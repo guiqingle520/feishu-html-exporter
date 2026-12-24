@@ -1,0 +1,66 @@
+name: Release Chrome extension
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+
+      - name: Validate and package
+        id: package
+        shell: pwsh
+        run: |
+          $version = (Get-Content -Raw -LiteralPath manifest.json | ConvertFrom-Json).version
+          if ($version -cnotmatch '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$') {
+            throw 'manifest.json must use a three-part extension version.'
+          }
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -cne "v$version") {
+            throw "Tag $env:GITHUB_REF_NAME must match manifest version v$version."
+          }
+          node --check background.js
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node --check exporter.js
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $name = 'feishu-html-exporter'
+          $stage = Join-Path $env:RUNNER_TEMP $name
+          $archive = Join-Path $env:RUNNER_TEMP "$name-$version.zip"
+          New-Item -ItemType Directory -Path $stage | Out-Null
+          Copy-Item -LiteralPath manifest.json, background.js, exporter.js, README.md -Destination $stage
+          Compress-Archive -LiteralPath $stage -DestinationPath $archive
+          "archive=$archive" >> $env:GITHUB_OUTPUT
+          Write-Host "Packaged $archive"
+
+      - name: Publish GitHub Release
+        if: github.event_name == 'push' && github.ref_type == 'tag'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_ARCHIVE: ${{ steps.package.outputs.archive }}
+        run: |
+          $asset = Split-Path -Leaf $env:RELEASE_ARCHIVE
+          $release = gh release view $env:GITHUB_REF_NAME --json assets 2>$null
+          if ($LASTEXITCODE -eq 0) {
+            if ($asset -in ($release | ConvertFrom-Json).assets.name) {
+              Write-Host "Release asset $asset already exists."
+              exit 0
+            }
+            gh release upload $env:GITHUB_REF_NAME $env:RELEASE_ARCHIVE
+          } else {
+            gh release create $env:GITHUB_REF_NAME $env:RELEASE_ARCHIVE --verify-tag --generate-notes
+          }
+          exit $LASTEXITCODE
