@@ -14,7 +14,7 @@
 
   function bitmap(canvas) {
     const { width, height } = canvas;
-    const pixels = canvas.getContext("2d").getImageData(0, 0, width, height).data;
+    const pixels = canvas.getContext("2d", { willReadFrequently: true }).getImageData(0, 0, width, height).data;
     return {
       width, height,
       ink(x, y) {
@@ -122,6 +122,15 @@
       ? ranked[0].value : null;
   }
 
+  function matchAny(shape, valid, distractors, bold = false) {
+    if (!shape) return null;
+    const ranked = rank(shape, [...valid, ...distractors], bold);
+    const best = ranked[0];
+    const bestDistractor = ranked.find(item => !valid.includes(item.value));
+    return valid.includes(best.value) && best.cost <= 0.53 &&
+      (!bestDistractor || bestDistractor.cost - best.cost >= 0.07) ? best.value : null;
+  }
+
   function matchCell(image, shape, column) {
     const values = apColumns[column];
     const value = match(shape, values);
@@ -154,7 +163,7 @@
     const title = textShape(image, left, top, right, split);
     const abbreviation = textShape(image, left, split, right, bottom);
     return Boolean(match(title, ["措施优先级"], true) &&
-      ["AP", "(AP)"].some(label => match(abbreviation, [label], true)));
+      matchAny(abbreviation, ["AP", "(AP)"], ["S", "O", "D", "RPN", "SOD"], true));
   }
 
   function fromCanvas(canvas) {
