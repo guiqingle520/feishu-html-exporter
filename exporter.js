@@ -1,5 +1,5 @@
 (() => {
-  const version = "0.1.8";
+  const version = "0.1.9";
   if (globalThis.feishuHtmlExporter?.version === version) return;
 
   const properties = [
@@ -34,6 +34,10 @@
     "colgroup", "ul", "ol", "li", "pre", "code", "blockquote", "a", "img", "br",
     "hr", "strong", "em", "b", "i", "u", "s", "sup", "sub", "mark", "figure",
     "figcaption", "section", "article"]);
+  const boardPreviewSelector = ".whiteboard_layer";
+  const boardCanvasSelector = "canvas.whiteboad-x-normal-canvas";
+  const boardViewerSelector = ".whiteboard-view-container.is-fullscreen";
+  const boardCloseSelector = 'button[data-e2e="wb-fullscreen-close"]';
   const nextRender = () => new Promise(resolve => setTimeout(resolve, 240));
   const escape = value => String(value).replace(/[&<>"']/g, c =>
     ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
@@ -47,24 +51,34 @@
     });
   }
 
-  function toPng(image) {
-    const width = image.naturalWidth || image.width;
-    const height = image.naturalHeight || image.height;
+  function snapshotImage(image) {
+    const width = image.naturalWidth;
+    const height = image.naturalHeight;
     if (!width || !height) return null;
     try {
-      if (image instanceof HTMLCanvasElement) return image.toDataURL("image/png");
       const canvas = document.createElement("canvas");
       canvas.width = width;
       canvas.height = height;
       canvas.getContext("2d").drawImage(image, 0, 0);
-      return canvas.toDataURL("image/png");
+      return canvas;
     } catch {
       return null;
     }
   }
 
+  async function encodeImage(canvas) {
+    if (!canvas) return null;
+    try {
+      const blob = await new Promise(resolve => canvas.toBlob(resolve, "image/png"));
+      return blob ? await blobData(blob) : null;
+    } catch {
+      return null;
+    } finally {
+      canvas.width = 0;
+    }
+  }
+
   async function getImage(url) {
-    if (raster.test(url)) return url;
     if (/^(https?:|blob:)/i.test(url)) {
       const modes = new URL(url).origin === location.origin ? ["include"] : ["omit", "include"];
       for (const credentials of modes) {
@@ -130,12 +144,31 @@
       [...wrapper.children].some(child => child.hasAttribute("data-block-id")));
   }
 
-  function boardImage(block) {
-    const layers = [...block.querySelectorAll(".whiteboad-x-normal-canvas")].filter(canvas =>
+  function boardDrawingBounds(pixels, width, height) {
+    const colors = new Uint32Array(pixels.buffer, pixels.byteOffset, pixels.byteLength / 4);
+    const background = colors[0];
+    if (colors[width - 1] !== background || colors[colors.length - width] !== background ||
+        colors[colors.length - 1] !== background) return null;
+    let left = width, top = height, right = -1, bottom = -1;
+    for (let y = 0; y < height; y++) {
+      for (let x = 0; x < width; x++) {
+        if (colors[y * width + x] === background) continue;
+        left = Math.min(left, x);
+        top = Math.min(top, y);
+        right = Math.max(right, x);
+        bottom = Math.max(bottom, y);
+      }
+    }
+    return right < left ? null : { left, top, width: right - left + 1, height: bottom - top + 1 };
+  }
+
+  function boardImage(block, preview) {
+    const layers = [...block.querySelectorAll(boardCanvasSelector)].filter(canvas =>
       canvas.width && canvas.height && canvas.getBoundingClientRect().width &&
       getComputedStyle(canvas).visibility === "visible");
     if (!layers.length) return null;
     const rect = layers[0].getBoundingClientRect();
+    if (preview && layers[0].width * layers[0].height > 24000000) return null;
     const canvas = document.createElement("canvas");
     canvas.width = layers[0].width;
     canvas.height = layers[0].height;
@@ -148,16 +181,62 @@
         context.drawImage(layer, (bounds.left - rect.left) * scaleX, (bounds.top - rect.top) * scaleY,
           bounds.width * scaleX, bounds.height * scaleY);
       }
-      if (!context.getImageData(0, 0, canvas.width, canvas.height).data.some(
-        (value, index) => index % 4 === 3 && value > 0)) return null;
+      const pixels = context.getImageData(0, 0, canvas.width, canvas.height).data;
+      if (!pixels.some((value, index) => index % 4 === 3 && value > 0)) return null;
+      const bounds = boardDrawingBounds(pixels, canvas.width, canvas.height);
+      let output = canvas;
+      if (preview) {
+        if (!bounds) return null;
+        const widthGain = bounds.width / preview.boardBounds.width;
+        const heightGain = bounds.height / preview.boardBounds.height;
+        if (widthGain < 1.25 || heightGain < 1.25 ||
+            Math.abs(Math.log(widthGain / heightGain)) > 0.12 ||
+            bounds.left < 3 || bounds.top < 3 || bounds.left + bounds.width > canvas.width - 3 ||
+            bounds.top + bounds.height > canvas.height - 3) return null;
+        const padding = 16;
+        const left = Math.max(0, bounds.left - padding);
+        const top = Math.max(0, bounds.top - padding);
+        output = document.createElement("canvas");
+        output.width = Math.min(canvas.width, bounds.left + bounds.width + padding) - left;
+        output.height = Math.min(canvas.height, bounds.top + bounds.height + padding) - top;
+        output.getContext("2d").drawImage(canvas, left, top, output.width, output.height,
+          0, 0, output.width, output.height);
+      }
       const image = document.createElement("img");
-      image.src = canvas.toDataURL("image/png");
+      image.src = output.toDataURL("image/png");
       image.alt = "飞书画板";
-      image.style.cssText = "display:block;max-width:100%;height:auto;width:" + rect.width + "px";
-      return image;
+      image.style.cssText = "display:block;max-width:100%;height:auto";
+      image.style.width = preview ? preview.copy.style.width : rect.width + "px";
+      return { image, bounds };
     } catch {
       return null;
     }
+  }
+
+  function openBoardInDocument(root, scroller) {
+    const viewer = document.querySelector(boardViewerSelector);
+    const close = viewer?.querySelector(boardCloseSelector);
+    if (!close) return null;
+
+    // The open board's canvas lives in the fullscreen viewer instead of its inline preview.
+    const viewport = scroller.getBoundingClientRect();
+    const candidates = [...root.querySelectorAll(".docx-whiteboard-block")].filter(block => {
+      const preview = block.querySelector(boardPreviewSelector);
+      if (!preview || preview.querySelector(boardCanvasSelector)) return false;
+      const rect = preview.getBoundingClientRect();
+      return rect.height && rect.bottom > viewport.top && rect.top < viewport.bottom;
+    });
+    const selected = candidates.filter(block => block.querySelector(".whiteboard-block_container__selected"));
+    const board = selected.length === 1 ? selected[0] : candidates.length === 1 ? candidates[0] : null;
+    return board ? { key: board.dataset.blockId, viewer, close } : null;
+  }
+
+  function showBoardViewer(canvas) {
+    const rect = canvas.getBoundingClientRect();
+    canvas.dispatchEvent(new MouseEvent("dblclick", {
+      bubbles: true, cancelable: true, view: window, detail: 2,
+      clientX: rect.left + rect.width / 2, clientY: rect.top + rect.height / 2
+    }));
   }
 
   function captureSheet(block, viewport, previous) {
@@ -231,18 +310,25 @@
     }
   }
 
-  function sheetImage(sheet) {
-    if (!sheet) return { complete: false };
+  function sheetCoverage(sheet) {
+    if (!sheet) return { painted: false, complete: false };
     const start = sheet.coverage.indexOf(1);
+    if (start < 0) return { painted: false, complete: false };
     const end = sheet.coverage.lastIndexOf(1) + 1;
-    if (start < 0) return { complete: false };
+    let gaps = 0;
+    for (let row = start; row < end && gaps <= 8; row++) {
+      if (!sheet.coverage[row]) gaps++;
+    }
+    const complete = !sheet.scrollable && start <= 36 && sheet.coverage.length - end <= 36 && gaps <= 8;
+    return { painted: true, complete };
+  }
+
+  function sheetImage(sheet) {
     const image = document.createElement("img");
     image.src = sheet.canvas.toDataURL("image/png");
     image.alt = "飞书电子表格";
     image.style.cssText = "display:block;max-width:100%;height:auto";
-    const gaps = sheet.coverage.slice(start, end).filter(value => !value).length;
-    const complete = !sheet.scrollable && start <= 36 && sheet.coverage.length - end <= 36 && gaps <= 8;
-    return { image, complete };
+    return image;
   }
 
   function structuredSheet(block, tasks, images, stats) {
@@ -328,17 +414,24 @@
 
     const embed = (url, image, apply) => {
       if (!url) { stats.missingImages++; return; }
-      // Retain a canvas fallback before the editor can recycle this image.
-      let data = imageCache.get(url);
-      if (!data) {
-        const fallback = image && toPng(image);
-        data = getImage(url).then(result => {
-          if (!result && !fallback) imageCache.delete(url);
-          return result || fallback;
+      if (raster.test(url)) { apply(url); stats.images++; return; }
+      let entry = imageCache.get(url);
+      if (!entry) {
+        entry = { snapshot: null, settled: false };
+        entry.data = getImage(url).then(async result => {
+          entry.settled = true;
+          const snapshot = entry.snapshot;
+          entry.snapshot = null;
+          if (result && snapshot) snapshot.width = 0;
+          const embedded = result || await encodeImage(snapshot);
+          if (!embedded) imageCache.delete(url);
+          return embedded;
         });
-        imageCache.set(url, data);
+        imageCache.set(url, entry);
       }
-      pending.push(data.then(result => {
+      // Keep the rendered pixels before the editor can recycle the source.
+      if (image && !entry.settled && !entry.snapshot) entry.snapshot = snapshotImage(image);
+      pending.push(entry.data.then(result => {
         if (result) { apply(result); stats.images++; }
         else stats.missingImages++;
       }));
@@ -347,17 +440,19 @@
     if (tag === "img") {
       embed(source.currentSrc || source.src, source, data => { target.src = data; });
     } else if (tag === "canvas") {
-      const data = toPng(source);
+      let data;
+      try { data = source.toDataURL("image/png"); } catch { /* Canvas is unreadable. */ }
       if (data && raster.test(data)) { target.src = data; stats.images++; }
       else stats.missingImages++;
     } else {
       const background = computed.backgroundImage.match(/^url\(["']?(.*?)["']?\)$/);
       if (background) {
+        const { backgroundSize, backgroundPosition, backgroundRepeat } = computed;
         embed(background[1], null, data => {
           target.style.backgroundImage = 'url("' + data + '")';
-          target.style.backgroundSize = computed.backgroundSize;
-          target.style.backgroundPosition = computed.backgroundPosition;
-          target.style.backgroundRepeat = computed.backgroundRepeat;
+          target.style.backgroundSize = backgroundSize;
+          target.style.backgroundPosition = backgroundPosition;
+          target.style.backgroundRepeat = backgroundRepeat;
         });
       }
       for (const child of source.childNodes) {
@@ -404,6 +499,8 @@
       || "飞书文档";
     const width = Math.max(640, root.clientWidth);
     const originalTop = scroller.scrollTop;
+    const openBoard = openBoardInDocument(root, scroller);
+    let restoreBoard = false;
     const blocks = new Map();
     const images = new Map();
     const imageTasks = [];
@@ -456,6 +553,57 @@
       } while (true);
     }
 
+    async function waitForBoard(find) {
+      for (let attempt = 0; attempt < 5; attempt++) {
+        await waitForVisible();
+        const result = find();
+        if (result) return result;
+        await nextRender();
+      }
+      return null;
+    }
+
+    async function sharpenBoard(key, item) {
+      if (document.querySelector(boardViewerSelector)) return;
+      await scrollAndRender(item.y - scroller.clientHeight / 3);
+      const preview = await waitForBoard(() => {
+        const element = liveBlock(key)?.querySelector(".whiteboard-view-container:not(.is-fullscreen)");
+        return element?.querySelector(boardCanvasSelector) && element;
+      });
+      if (!preview || document.querySelector(boardViewerSelector)) return;
+      const canvas = preview.querySelector(boardCanvasSelector);
+      const width = canvas.width;
+      const height = canvas.height;
+      const layoutWidth = preview.clientWidth;
+      const layoutHeight = preview.clientHeight;
+      if (!width || !height || !layoutWidth || !layoutHeight) return;
+      const scale = Math.min(3, Math.sqrt(24000000 / (width * height)));
+      if (scale < 1.25) return;
+      const style = preview.getAttribute("style");
+      try {
+        // Let the board redraw on a larger backing canvas while keeping its on-screen size.
+        preview.style.setProperty("width", Math.round(layoutWidth * scale) + "px", "important");
+        preview.style.setProperty("height", Math.round(layoutHeight * scale) + "px", "important");
+        preview.style.setProperty("transform-origin", "0 0", "important");
+        preview.style.setProperty("transform", "scale(" + 1 / scale + ")", "important");
+        const redrawn = await waitForBoard(() => {
+          const layer = preview.querySelector(boardCanvasSelector);
+          return layer && layer.width >= width * 1.25 && layer.height >= height * 1.25;
+        });
+        if (!redrawn) return;
+        await nextRender();
+        if (!preview.isConnected || document.querySelector(boardViewerSelector)) return;
+        const sharper = boardImage(preview, item);
+        if (sharper) {
+          sharper.image.setAttribute("data-export-block", key);
+          item.copy = sharper.image;
+        }
+      } finally {
+        if (style === null) preview.removeAttribute("style");
+        else preview.setAttribute("style", style);
+      }
+    }
+
     function updateOutline() {
       for (const item of document.querySelectorAll(".catalogue__list-item[data-source-level][data-id]")) {
         if (Number(item.dataset.sourceLevel) > 0) outline.add(item.dataset.id);
@@ -490,7 +638,7 @@
       }
     }
 
-    function readWindow(top, retryKey) {
+    function readWindow(top, retryKeys, mountedBlocks) {
       const bottom = top + scroller.clientHeight;
       const viewport = scroller.getBoundingClientRect();
       const scrollerTop = viewport.top;
@@ -500,15 +648,17 @@
         if (parentBlock && root.contains(parentBlock)) continue;
         const rect = block.getBoundingClientRect();
         const y = rect.top - scrollerTop + top;
-        if (!rect.height || y + rect.height < top - 250 || y > bottom + 250) continue;
-
+        if (!rect.height) continue;
         const key = block.dataset.blockId;
+        mountedBlocks?.add(key);
+        if (y + rect.height < top - 250 || y > bottom + 250) continue;
         nearby.push(key);
         blockPositions.set(key, y);
         const previewPending = Boolean(block.querySelector(".docx-block-loading-visible"));
         const imagePending = block.dataset.blockType === "image" &&
           ![...block.querySelectorAll("img")].some(image => image.complete && image.naturalWidth);
-        if (!previewPending && !imagePending) {
+        const loaded = !previewPending && !imagePending;
+        if (loaded) {
           loadedBlocks.add(key);
           pendingBlocks.delete(key);
         } else if (!loadedBlocks.has(key)) {
@@ -516,7 +666,7 @@
         }
         if (block.dataset.recordId && /^heading/.test(block.dataset.blockType || "") &&
             block.innerText.trim()) seenHeadings.add(block.dataset.recordId);
-        if (retryKey && retryKey !== key) continue;
+        const retry = retryKeys?.has(key);
         if (block.matches(".docx-sheet-block, [data-block-type='sheet']")) {
           const sheet = sheets.get(key) || {};
           if (!sheet.table) {
@@ -556,14 +706,20 @@
           .filter(node => !(node instanceof HTMLImageElement) || node.complete && node.naturalWidth).length;
         const score = textLength + mediaCount * 500;
         const existing = blocks.get(key);
+        const recovered = loaded && existing && !existing.loaded;
         if (existing && (existing.tableRows > tableRows ||
-            !retryKey && existing.tableRows === tableRows && existing.score >= score)) continue;
+            !retry && !recovered && existing.tableRows === tableRows && existing.score >= score)) continue;
         const stats = { images: 0, missingImages: 0 };
         const tasks = [];
         let copy;
+        let boardBounds;
         if (block.matches(".docx-whiteboard-block")) {
-          copy = boardImage(block);
-          if (copy) stats.images++;
+          const board = boardImage(block);
+          if (board) {
+            copy = board.image;
+            boardBounds = board.bounds;
+            stats.images++;
+          }
         } else {
           copy = readNode(block, tasks, images, stats, block);
         }
@@ -574,35 +730,44 @@
           wrapper.replaceChildren();
         }
         copy.setAttribute("data-export-block", key);
-        const candidate = { copy, y, score, stats, tableRows };
-        const ready = Promise.all(tasks).then(() => {
-          if (retryKey && (!existing || tableRows > existing.tableRows ||
-              stats.missingImages < existing.stats.missingImages &&
-              stats.images >= existing.stats.images && score >= existing.score)) {
-            blocks.set(key, candidate);
-          }
-        });
-        if (!retryKey) {
-          blocks.set(key, candidate);
-          imageTasks.push(ready);
+        const candidate = { copy, y, score, stats, tableRows, loaded, boardBounds };
+        if (retry) {
+          imageTasks.push(Promise.all(tasks).then(() => {
+            const current = blocks.get(key);
+            if (!current || tableRows > current.tableRows || tableRows === current.tableRows &&
+                (loaded && !current.loaded || stats.missingImages < current.stats.missingImages &&
+                 stats.images >= current.stats.images && score >= current.score)) {
+              blocks.set(key, candidate);
+            }
+          }));
         } else {
-          return ready;
+          blocks.set(key, candidate);
+          for (const task of tasks) imageTasks.push(task);
         }
       }
-      if (!retryKey) {
-        let next = null;
-        for (const key of nearby.reverse()) {
-          if (!documentOrder.includes(key)) {
-            if (next === null) documentOrder.push(key);
-            else documentOrder.splice(documentOrder.indexOf(next), 0, key);
-          }
-          next = key;
+      let next = null;
+      for (const key of nearby.reverse()) {
+        if (!documentOrder.includes(key)) {
+          if (next === null) documentOrder.push(key);
+          else documentOrder.splice(documentOrder.indexOf(next), 0, key);
         }
+        next = key;
       }
     }
 
+    let firstPassChanged = false;
+    const firstPassObserver = new MutationObserver(() => { firstPassChanged = true; });
     document.addEventListener("visibilitychange", visibilityChanged);
     try {
+      if (openBoard) {
+        await waitForVisible();
+        openBoard.close.click();
+        for (let attempt = 0; attempt < 5 && openBoard.viewer.matches(boardViewerSelector); attempt++) {
+          await nextRender();
+          if (!openBoard.viewer.isConnected) break;
+        }
+        restoreBoard = !document.querySelector(boardViewerSelector);
+      }
       await scrollAndRender(0);
       const coverSource = document.querySelector(".doc-cover-image");
       const cover = coverSource && readNode(coverSource, imageTasks, images, frontStats);
@@ -611,6 +776,11 @@
       front.cover = cover;
       front.heading = headingCopy;
       const step = Math.max(100, Math.floor(scroller.clientHeight * 0.58));
+      const firstExtent = scroller.scrollHeight;
+      const mountedBlocks = new Set();
+      let coveredEnd = 0;
+      let firstPassSettled = false;
+      firstPassObserver.observe(root, { childList: true, characterData: true, attributes: true, subtree: true });
       let lastSignature = "";
       let highestExtent = 0;
       for (let pass = 0; pass < 4 && activeNow() < deadline; pass++) {
@@ -618,7 +788,8 @@
         let endSince = 0;
         let position = reverse ? scroller.scrollHeight : 0;
         while (activeNow() < deadline) {
-          await scrollAndRender(position);
+          // The initial scroll for the title and cover already settled this window.
+          if (pass || position) await scrollAndRender(position);
           const top = scroller.scrollTop;
           const bottom = top + scroller.clientHeight;
           const extent = scroller.scrollHeight;
@@ -631,18 +802,36 @@
                 getComputedStyle(node).visibility !== "hidden";
             });
           updateOutline();
-          readWindow(top);
+          if (pass === 0) {
+            if (top > coveredEnd + 3 || extent !== firstExtent || loading) firstPassChanged = true;
+            coveredEnd = Math.max(coveredEnd, bottom);
+          }
+          readWindow(top, null, pass === 0 && !firstPassChanged ? mountedBlocks : null);
           const ratio = Math.min(1, bottom / extent);
           progress(Math.min(98, Math.round(25 * (pass + (reverse ? 1 - ratio : ratio)))));
           if (reverse && top < 3) break;
           if (!reverse && bottom >= extent - 3) {
             endSince ||= activeNow();
             const settled = activeNow() - endSince;
-            if ((!loading && settled >= 1500) || settled >= 4500) break;
+            if ((!loading && settled >= 1500) || settled >= 4500) {
+              if (pass === 0) firstPassSettled = !loading;
+              break;
+            }
           } else {
             endSince = 0;
           }
           position = reverse ? Math.max(0, top - step) : top + step;
+        }
+        if (pass === 0) {
+          firstPassChanged ||= firstPassObserver.takeRecords().length > 0;
+          firstPassObserver.disconnect();
+          // Keep the reverse pass for recycled DOM, virtual children, and tables with their own loading.
+          if (firstPassSettled && !firstPassChanged && mountedBlocks.size &&
+              !tablePositions.size && !sheets.size && !nested.size && !pendingOutline() &&
+              !pendingBlocks.size && [...mountedBlocks].every(key => blocks.has(key))) {
+            stable = true;
+            break;
+          }
         }
         const rows = [...tableRowsById.values()].reduce((count, table) => count + table.size, 0);
         const painted = [...sheets.values()].reduce((count, sheet) =>
@@ -656,32 +845,64 @@
         }
         lastSignature = signature;
       }
-      for (const [key, y] of blockPositions) {
-        if (blocks.has(key) && !pendingBlocks.has(key)) continue;
-        await scrollAndRender(y - scroller.clientHeight / 3);
-        await readWindow(scroller.scrollTop, key);
-      }
-      for (const [key, y] of tablePositions) {
-        if (blocks.get(key)?.tableRows) continue;
-        await scrollAndRender(y - scroller.clientHeight / 3);
-        readWindow(scroller.scrollTop);
-      }
       await Promise.all(imageTasks);
-      for (const [key, block] of blocks) {
-        if (!block.stats.missingImages) continue;
-        await scrollAndRender(block.y - scroller.clientHeight / 3);
-        const visibleImages = [...(liveBlock(key)?.querySelectorAll("img") || [])];
-        await Promise.race([
-          Promise.allSettled(visibleImages.map(image => image.decode())),
-          new Promise(resolve => setTimeout(resolve, 1500))
-        ]);
-        await waitForVisible();
-        await readWindow(scroller.scrollTop, key);
+      imageTasks.length = 0;
+      const retryDeadline = activeNow() + 30000;
+      for (let retryPass = 0; retryPass < 2 && activeNow() < retryDeadline; retryPass++) {
+        const retryPositions = [...blockPositions].filter(([key]) => {
+          const block = blocks.get(key);
+          const sheet = sheets.get(key);
+          return !block || block.loaded === false || pendingBlocks.has(key) || block.stats.missingImages ||
+            tablePositions.has(key) && !block.tableRows || sheet && !sheet.table && !sheet.frame;
+        }).sort(([, a], [, b]) => a - b);
+        if (!retryPositions.length) break;
+        for (let i = 0; i < retryPositions.length && activeNow() < retryDeadline;) {
+          const firstY = retryPositions[i][1];
+          const height = scroller.clientHeight;
+          const keys = new Set();
+          while (i < retryPositions.length && retryPositions[i][1] <= firstY + height / 2) {
+            keys.add(retryPositions[i++][0]);
+          }
+          await scrollAndRender(firstY - height / 3);
+          const decodes = [];
+          for (const key of keys) {
+            for (const image of liveBlock(key)?.querySelectorAll("img") || []) {
+              if (!image.complete || !image.naturalWidth) decodes.push(image.decode());
+            }
+          }
+          if (decodes.length) {
+            const decodeWait = Math.max(0, Math.min(1500, retryDeadline - activeNow()));
+            await Promise.race([
+              Promise.allSettled(decodes),
+              new Promise(resolve => setTimeout(resolve, decodeWait))
+            ]);
+          }
+          await waitForVisible();
+          readWindow(scroller.scrollTop, keys);
+        }
+        await Promise.all(imageTasks);
+        imageTasks.length = 0;
+      }
+      const boardDeadline = activeNow() + 30000;
+      for (const [key, item] of blocks) {
+        if (activeNow() >= boardDeadline) break;
+        if (item.boardBounds) await sharpenBoard(key, item);
       }
       await waitForVisible();
     } finally {
+      firstPassObserver.disconnect();
       document.removeEventListener("visibilitychange", visibilityChanged);
       scroller.scrollTo({ top: originalTop, behavior: "instant" });
+      if (restoreBoard && root.isConnected) {
+        for (let attempt = 0; attempt < 5 && !document.querySelector(boardViewerSelector); attempt++) {
+          await nextRender();
+          const preview = liveBlock(openBoard.key)?.querySelector(boardPreviewSelector);
+          const canvas = preview?.querySelector(boardCanvasSelector);
+          if (!canvas || document.querySelector(boardViewerSelector)) continue;
+          showBoardViewer(canvas);
+          break;
+        }
+      }
     }
 
     const rank = new Map(documentOrder.map((id, index) => [id, index]));
@@ -701,9 +922,9 @@
       const item = blocks.get(key);
       item.copy = document.createElement("div");
       item.copy.setAttribute("data-export-block", key);
-      const fallback = !sheet.table && key !== overrideKey ? sheetImage(sheet.frame) : null;
+      const coverage = !sheet.table && key !== overrideKey ? sheetCoverage(sheet.frame) : null;
       const model = key === overrideKey ? workbookOverride.model :
-        (fallback?.complete ? globalThis.feishuSheetCanvas.fromCanvas(sheet.frame.canvas) : null);
+        (coverage?.complete ? globalThis.feishuSheetCanvas.fromCanvas(sheet.frame.canvas) : null);
       const table = model ? globalThis.feishuSheetTable.toTable(model) : sheet.table;
       if (table) {
         item.copy.append(table);
@@ -716,9 +937,9 @@
           item.copy.append(note);
         }
       } else {
-        const { image, complete } = fallback;
-        if (image) {
-          item.copy.append(image);
+        const { painted, complete } = coverage;
+        if (painted) {
+          item.copy.append(sheetImage(sheet.frame));
           item.stats.images++;
           imageSheets++;
         }
@@ -753,7 +974,8 @@
       }
     }
     const missingImages = ordered.reduce((count, item) => count + item.stats.missingImages, frontStats.missingImages);
-    const missingBlocks = [...blockPositions.keys()].filter(key => !blocks.has(key) || pendingBlocks.has(key)).length;
+    const missingBlocks = [...blockPositions.keys()].filter(key =>
+      !blocks.has(key) || pendingBlocks.has(key) || blocks.get(key).loaded === false).length;
     const missingHeadings = pendingOutline();
     const missingTables = [...tablePositions.keys()].filter(key => !blocks.get(key)?.tableRows).length;
     const diagnostics = [];
