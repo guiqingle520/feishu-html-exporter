@@ -1,4 +1,5 @@
 const importMenu = "import-xlsx";
+const defaultActionTitle = "下载当前文档为 HTML";
 
 function requireDocument(tab) {
   const page = new URL(tab?.url || "about:blank");
@@ -15,7 +16,7 @@ async function startExport(tab, workbookOverride, expectedUrl) {
   }
   const target = { tabId: tab.id };
   const [injection] = await chrome.scripting.executeScript({
-    target, files: ["sheet-table.js", "sheet-canvas.js", "exporter.js"]
+    target, files: ["sheet-table.js", "sheet-canvas.js", "capture-media.js", "exporter.js"]
   });
   await chrome.scripting.executeScript({
     target: { tabId: tab.id, documentIds: [injection.documentId] },
@@ -28,6 +29,7 @@ async function startExport(tab, workbookOverride, expectedUrl) {
     }
   });
   await chrome.action.setBadgeText({ tabId: tab.id, text: "" });
+  await chrome.action.setTitle({ tabId: tab.id, title: defaultActionTitle });
 }
 
 async function showActionError(id, error) {

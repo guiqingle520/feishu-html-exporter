@@ -1,0 +1,217 @@
+(() => {
+  if (globalThis.feishuCaptureMedia) return;
+
+  const boardPreviewSelector = ".whiteboard_layer";
+  const boardCanvasSelector = "canvas.whiteboad-x-normal-canvas";
+  const boardViewerSelector = ".whiteboard-view-container.is-fullscreen";
+  const boardCloseSelector = 'button[data-e2e="wb-fullscreen-close"]';
+
+  function boardDrawingBounds(pixels, width, height) {
+    // A common color in all four corners provides a background for measuring the drawing.
+    const colors = new Uint32Array(pixels.buffer, pixels.byteOffset, pixels.byteLength / 4);
+    const background = colors[0];
+    if (colors[width - 1] !== background || colors[colors.length - width] !== background ||
+        colors[colors.length - 1] !== background) return null;
+    let left = width, top = height, right = -1, bottom = -1;
+    for (let y = 0; y < height; y++) {
+      for (let x = 0; x < width; x++) {
+        if (colors[y * width + x] === background) continue;
+        left = Math.min(left, x);
+        top = Math.min(top, y);
+        right = Math.max(right, x);
+        bottom = Math.max(bottom, y);
+      }
+    }
+    return right < left ? null : { left, top, width: right - left + 1, height: bottom - top + 1 };
+  }
+
+  function boardImage(block, preview) {
+    const layers = [...block.querySelectorAll(boardCanvasSelector)].filter(canvas => {
+      const box = canvas.getBoundingClientRect();
+      return canvas.width && canvas.height && box.width && box.height &&
+        getComputedStyle(canvas).visibility === "visible";
+    });
+    if (!layers.length) return null;
+    const rect = layers[0].getBoundingClientRect();
+    if (preview && layers[0].width * layers[0].height > 24000000) return null;
+    const canvas = document.createElement("canvas");
+    let output = canvas;
+    try {
+      canvas.width = layers[0].width;
+      canvas.height = layers[0].height;
+      const context = canvas.getContext("2d");
+      const scaleX = canvas.width / rect.width;
+      const scaleY = canvas.height / rect.height;
+      for (const layer of layers) {
+        const bounds = layer.getBoundingClientRect();
+        context.drawImage(layer, (bounds.left - rect.left) * scaleX, (bounds.top - rect.top) * scaleY,
+          bounds.width * scaleX, bounds.height * scaleY);
+      }
+      const pixels = context.getImageData(0, 0, canvas.width, canvas.height).data;
+      if (!pixels.some((value, index) => index % 4 === 3 && value > 0)) return null;
+      const bounds = boardDrawingBounds(pixels, canvas.width, canvas.height);
+      if (preview) {
+        // A complete redraw should grow on both axes, preserve the drawing's proportions, and leave a margin.
+        if (!bounds) return null;
+        const widthGain = bounds.width / preview.boardBounds.width;
+        const heightGain = bounds.height / preview.boardBounds.height;
+        if (widthGain < 1.25 || heightGain < 1.25 ||
+            Math.abs(Math.log(widthGain / heightGain)) > 0.12 ||
+            bounds.left < 3 || bounds.top < 3 || bounds.left + bounds.width > canvas.width - 3 ||
+            bounds.top + bounds.height > canvas.height - 3) return null;
+        const padding = 16;
+        const left = Math.max(0, bounds.left - padding);
+        const top = Math.max(0, bounds.top - padding);
+        output = document.createElement("canvas");
+        output.width = Math.min(canvas.width, bounds.left + bounds.width + padding) - left;
+        output.height = Math.min(canvas.height, bounds.top + bounds.height + padding) - top;
+        output.getContext("2d").drawImage(canvas, left, top, output.width, output.height,
+          0, 0, output.width, output.height);
+      }
+      const image = document.createElement("img");
+      image.src = output.toDataURL("image/png");
+      image.alt = "飞书画板";
+      image.style.cssText = "display:block;max-width:100%;height:auto";
+      image.style.width = preview ? preview.copy.style.width : rect.width + "px";
+      return { image, bounds };
+    } catch {
+      return null;
+    } finally {
+      if (output !== canvas) output.width = 0;
+      canvas.width = 0;
+    }
+  }
+
+  function openBoardInDocument(root, scroller) {
+    const viewer = document.querySelector(boardViewerSelector);
+    const close = viewer?.querySelector(boardCloseSelector);
+    if (!close) return null;
+
+    // The open board's canvas lives in the fullscreen viewer instead of its inline preview.
+    const viewport = scroller.getBoundingClientRect();
+    const candidates = [...root.querySelectorAll(".docx-whiteboard-block")].filter(block => {
+      const preview = block.querySelector(boardPreviewSelector);
+      if (!preview || preview.querySelector(boardCanvasSelector)) return false;
+      const rect = preview.getBoundingClientRect();
+      return rect.height && rect.bottom > viewport.top && rect.top < viewport.bottom;
+    });
+    const selected = candidates.filter(block => block.querySelector(".whiteboard-block_container__selected"));
+    // A unique match gives capture() the block ID it needs to reopen the same board.
+    const board = selected.length === 1 ? selected[0] : candidates.length === 1 ? candidates[0] : null;
+    return board ? { key: board.dataset.blockId, viewer, close } : null;
+  }
+
+  function showBoardViewer(canvas) {
+    const rect = canvas.getBoundingClientRect();
+    canvas.dispatchEvent(new MouseEvent("dblclick", {
+      bubbles: true, cancelable: true, view: window, detail: 2,
+      clientX: rect.left + rect.width / 2, clientY: rect.top + rect.height / 2
+    }));
+  }
+
+  function captureSheet(block, viewport, previous) {
+    const surface = block.querySelector(".embed-spreadsheet, .embed-spreadsheet-wrap, .spreadsheet-wrap") || block;
+    const blockBounds = block.getBoundingClientRect();
+    const surfaceBounds = surface.getBoundingClientRect();
+    const rect = surfaceBounds.height + 90 < blockBounds.height ? blockBounds : surfaceBounds;
+    const width = Math.round(rect.width);
+    const height = Math.round(rect.height);
+    if (!width || !height || width * height > 24000000) return previous;
+
+    const layers = [...surface.querySelectorAll("canvas")].filter(canvas =>
+      canvas.width && canvas.height && getComputedStyle(canvas).visibility === "visible");
+    const grid = layers.filter(canvas => canvas.matches(".spreadsheet-canvas"));
+    const primary = (grid.length ? grid : layers).reduce((largest, canvas) =>
+      !largest || canvas.width * canvas.height > largest.width * largest.height ? canvas : largest, null);
+    if (!primary) return previous;
+    const bounds = primary.getBoundingClientRect();
+    const start = Math.max(0, Math.round(Math.max(viewport.top, bounds.top) - rect.top));
+    const end = Math.min(height, Math.round(Math.min(viewport.bottom, bounds.bottom) - rect.top));
+    if (!bounds.width || end <= start) return previous;
+
+    const tile = document.createElement("canvas");
+    try {
+      tile.width = width;
+      tile.height = end - start;
+      const context = tile.getContext("2d", { willReadFrequently: true });
+      for (const layer of layers) {
+        const box = layer.getBoundingClientRect();
+        if (box.width && box.height) {
+          context.drawImage(layer, box.left - rect.left, box.top - rect.top - start, box.width, box.height);
+        }
+      }
+      const pixels = new Uint32Array(context.getImageData(0, 0, width, tile.height).data.buffer);
+      if (!pixels.some(pixel => pixel !== pixels[0])) return previous;
+      const coverage = new Uint8Array(tile.height);
+      // A transparent canvas, spinner, or empty backing layer is not sheet data.
+      for (let row = 0; row < tile.height; row++) {
+        const offset = row * width;
+        for (let x = 0; x < width; x++) {
+          const pixel = pixels[offset + x];
+          if ((pixel >>> 24) && (pixel & 0xffffff) !== 0xffffff) {
+            coverage[row] = 1;
+            break;
+          }
+        }
+      }
+      if (!coverage.some(Boolean)) return previous;
+      coverage.fill(1, coverage.indexOf(1), coverage.lastIndexOf(1) + 1);
+      if (previous && (previous.canvas.width !== width || previous.canvas.height !== height)) {
+        // Canvas coordinates changed during layout. Keep frames from the new layout together.
+        previous = null;
+      }
+      const result = previous || {
+        canvas: Object.assign(document.createElement("canvas"), { width, height }),
+        coverage: new Uint8Array(height),
+        scrollable: surface.scrollHeight > surface.clientHeight + 28 &&
+          /^(auto|scroll)$/.test(getComputedStyle(surface).overflowY)
+      };
+      const output = result.canvas.getContext("2d");
+      for (let row = 0; row < coverage.length;) {
+        if (!coverage[row]) { row++; continue; }
+        const first = row++;
+        while (coverage[row]) row++;
+        output.drawImage(tile, 0, first, width, row - first, 0, start + first, width, row - first);
+        result.coverage.fill(1, start + first, start + row);
+      }
+      return result;
+    } catch {
+      return previous;
+    } finally {
+      tile.width = 0;
+    }
+  }
+
+  function sheetCoverage(sheet) {
+    if (!sheet) return { painted: false, complete: false };
+    const start = sheet.coverage.indexOf(1);
+    if (start < 0) return { painted: false, complete: false };
+    const end = sheet.coverage.lastIndexOf(1) + 1;
+    let gaps = 0;
+    for (let row = start; row < end && gaps <= 8; row++) {
+      if (!sheet.coverage[row]) gaps++;
+    }
+    const complete = !sheet.scrollable && start <= 36 && sheet.coverage.length - end <= 36 && gaps <= 8;
+    return { painted: true, complete };
+  }
+
+  function sheetImage(sheet) {
+    const image = document.createElement("img");
+    image.src = sheet.canvas.toDataURL("image/png");
+    image.alt = "飞书电子表格";
+    image.style.cssText = "display:block;max-width:100%;height:auto";
+    return image;
+  }
+
+  globalThis.feishuCaptureMedia = {
+    boardPreviewSelector,
+    boardCanvasSelector,
+    boardViewerSelector,
+    boardImage,
+    openBoardInDocument,
+    showBoardViewer,
+    captureSheet,
+    sheetCoverage,
+    sheetImage
+  };
+})();

@@ -29,11 +29,11 @@ XLSX 读取使用随扩展打包的 SheetJS Community Edition 0.20.3，许可见
 
 ## 发布新版本
 
-更新 `manifest.json` 的版本号并提交推送后，创建并推送对应的版本标签。例如发布 `0.1.3`：
+同步更新 `manifest.json` 和 `exporter.js` 中的版本号并提交推送后，创建并推送对应的版本标签。例如发布 `0.1.10`：
 
 ```sh
-git tag v0.1.3
-git push origin v0.1.3
+git tag v0.1.10
+git push origin v0.1.10
 ```
 
 GitHub Actions 会校验版本与标签并将安装 ZIP 附到对应的 GitHub Release。也可以在 Actions 中手动运行「Release Chrome extension」，只验证打包。

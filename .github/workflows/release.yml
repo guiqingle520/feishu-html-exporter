@@ -28,10 +28,14 @@ jobs:
           if ($version -cnotmatch '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$') {
             throw 'manifest.json must use a three-part extension version.'
           }
+          $exporterVersionMatches = [regex]::Matches((Get-Content -Raw -LiteralPath exporter.js), '(?m)^\s*const version = "([^"]+)";\s*$')
+          if ($exporterVersionMatches.Count -ne 1 -or $exporterVersionMatches[0].Groups[1].Value -cne $version) {
+            throw "exporter.js version must match manifest version $version."
+          }
           if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -cne "v$version") {
             throw "Tag $env:GITHUB_REF_NAME must match manifest version v$version."
           }
-          foreach ($script in 'background.js', 'exporter.js', 'sheet-table.js', 'sheet-canvas.js', 'import.js', 'vendor/xlsx.mini.min.js') {
+          foreach ($script in 'background.js', 'capture-media.js', 'exporter.js', 'sheet-table.js', 'sheet-canvas.js', 'import.js', 'vendor/xlsx.mini.min.js') {
             node --check $script
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
@@ -40,7 +44,7 @@ jobs:
           $stage = Join-Path $env:RUNNER_TEMP $name
           $archive = Join-Path $env:RUNNER_TEMP "$name-$version.zip"
           New-Item -ItemType Directory -Path $stage | Out-Null
-          Copy-Item -LiteralPath manifest.json, background.js, exporter.js, sheet-table.js, sheet-canvas.js, import.html, import.js, README.md, vendor -Destination $stage -Recurse
+          Copy-Item -LiteralPath manifest.json, background.js, capture-media.js, exporter.js, sheet-table.js, sheet-canvas.js, import.html, import.js, README.md, vendor -Destination $stage -Recurse
           Compress-Archive -LiteralPath $stage -DestinationPath $archive
           "archive=$archive" >> $env:GITHUB_OUTPUT
           Write-Host "Packaged $archive"
