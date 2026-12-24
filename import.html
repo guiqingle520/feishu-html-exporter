@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>使用 XLSX 导出飞书文档</title>
+<style>
+  body { margin: 24px; color: #1f2329; font: 15px/1.5 system-ui, sans-serif; }
+  h1 { font-size: 20px; margin: 0 0 10px; }
+  p { margin: 8px 0 14px; }
+  label { display: block; margin: 14px 0 6px; font-weight: 600; }
+  select, input[type=number] { padding: 6px; }
+  button { background: #1456f0; color: white; border: 0; padding: 8px 14px; border-radius: 6px; }
+  button:disabled { background: #727b8c; }
+  #status { min-height: 1.5em; }
+</style>
+<h1>用 XLSX 还原嵌入电子表格</h1>
+<p>选择从飞书下载的工作簿。文件在本机读取，所选工作表将放到指定的电子表格位置。</p>
+<form id="form">
+  <label for="file">工作簿</label>
+  <input id="file" type="file" accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" required>
+  <label for="sheet">工作表</label>
+  <select id="sheet" required disabled></select>
+  <label for="position">文档里第几个嵌入电子表格</label>
+  <input id="position" type="number" min="1" step="1" value="1" required>
+  <label><input id="headers" type="checkbox" checked> 第一行是表头</label>
+  <p id="status" role="status" aria-live="polite"></p>
+  <button id="submit" type="submit" disabled>导出 HTML</button>
+</form>
+<script src="vendor/xlsx.mini.min.js"></script>
+<script src="sheet-table.js"></script>
+<script src="import.js"></script>
+</html>

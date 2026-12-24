@@ -99,6 +99,22 @@
       .find(value => value && !value.includes("none") && !value.includes("hidden")) ||
       "1px solid rgb(222, 224, 227)";
     table.style.borderCollapse = "collapse";
+    table.style.padding = "0";
+    table.style.margin = "0";
+    table.style.maxWidth = "100%";
+    const columns = [...table.querySelectorAll(":scope > colgroup > col, :scope > col")];
+    const widths = columns.map(column => parseFloat(column.style.width) || 0);
+    const totalWidth = widths.reduce((sum, width) => sum + width, 0);
+    if (totalWidth) {
+      for (const [index, column] of columns.entries()) {
+        if (widths[index]) column.style.width = 100 * widths[index] / totalWidth + "%";
+      }
+      table.style.minWidth = "min(100%, " + columns.length * 32 + "px)";
+    }
+    for (const row of table.rows) {
+      row.style.display = "table-row";
+      for (const cell of row.cells) cell.style.display = "table-cell";
+    }
     for (const element of [table, ...cells]) {
       for (const side of sides) {
         const style = element.style["border" + side + "Style"];
@@ -143,12 +159,127 @@
     }
   }
 
-  function readNode(source, pending, imageCache, stats, slotOwner) {
+  function captureSheet(block, viewport, previous) {
+    const surface = block.querySelector(".embed-spreadsheet, .embed-spreadsheet-wrap, .spreadsheet-wrap") || block;
+    const blockBounds = block.getBoundingClientRect();
+    const surfaceBounds = surface.getBoundingClientRect();
+    const rect = surfaceBounds.height + 90 < blockBounds.height ? blockBounds : surfaceBounds;
+    const width = Math.round(rect.width);
+    const height = Math.round(rect.height);
+    if (!width || !height || width * height > 24000000) return previous;
+
+    const layers = [...surface.querySelectorAll("canvas")].filter(canvas =>
+      canvas.width && canvas.height && getComputedStyle(canvas).visibility === "visible");
+    const grid = layers.filter(canvas => canvas.matches(".spreadsheet-canvas"));
+    const primary = (grid.length ? grid : layers).reduce((largest, canvas) =>
+      !largest || canvas.width * canvas.height > largest.width * largest.height ? canvas : largest, null);
+    if (!primary) return previous;
+    const bounds = primary.getBoundingClientRect();
+    const start = Math.max(0, Math.round(Math.max(viewport.top, bounds.top) - rect.top));
+    const end = Math.min(height, Math.round(Math.min(viewport.bottom, bounds.bottom) - rect.top));
+    if (!bounds.width || end <= start) return previous;
+
+    try {
+      const tile = document.createElement("canvas");
+      tile.width = width;
+      tile.height = end - start;
+      const context = tile.getContext("2d", { willReadFrequently: true });
+      for (const layer of layers) {
+        const box = layer.getBoundingClientRect();
+        if (box.width && box.height) {
+          context.drawImage(layer, box.left - rect.left, box.top - rect.top - start, box.width, box.height);
+        }
+      }
+      const pixels = new Uint32Array(context.getImageData(0, 0, width, tile.height).data.buffer);
+      if (!pixels.some(pixel => pixel !== pixels[0])) return previous;
+      const coverage = new Uint8Array(tile.height);
+      // A transparent canvas, spinner, or empty backing layer is not sheet data.
+      for (let row = 0; row < tile.height; row++) {
+        const offset = row * width;
+        for (let x = 0; x < width; x++) {
+          const pixel = pixels[offset + x];
+          if ((pixel >>> 24) && (pixel & 0xffffff) !== 0xffffff) {
+            coverage[row] = 1;
+            break;
+          }
+        }
+      }
+      if (!coverage.some(Boolean)) return previous;
+      coverage.fill(1, coverage.indexOf(1), coverage.lastIndexOf(1) + 1);
+      if (previous && (previous.canvas.width !== width || previous.canvas.height !== height)) {
+        // Canvas coordinates changed during layout. Keep frames from the new layout together.
+        previous = null;
+      }
+      const result = previous || {
+        canvas: Object.assign(document.createElement("canvas"), { width, height }),
+        coverage: new Uint8Array(height),
+        scrollable: surface.scrollHeight > surface.clientHeight + 28 &&
+          /^(auto|scroll)$/.test(getComputedStyle(surface).overflowY)
+      };
+      const output = result.canvas.getContext("2d");
+      for (let row = 0; row < coverage.length;) {
+        if (!coverage[row]) { row++; continue; }
+        const first = row++;
+        while (coverage[row]) row++;
+        output.drawImage(tile, 0, first, width, row - first, 0, start + first, width, row - first);
+        result.coverage.fill(1, start + first, start + row);
+      }
+      return result;
+    } catch {
+      return previous;
+    }
+  }
+
+  function sheetImage(sheet) {
+    if (!sheet) return { complete: false };
+    const start = sheet.coverage.indexOf(1);
+    const end = sheet.coverage.lastIndexOf(1) + 1;
+    if (start < 0) return { complete: false };
+    const image = document.createElement("img");
+    image.src = sheet.canvas.toDataURL("image/png");
+    image.alt = "飞书电子表格";
+    image.style.cssText = "display:block;max-width:100%;height:auto";
+    const gaps = sheet.coverage.slice(start, end).filter(value => !value).length;
+    const complete = !sheet.scrollable && start <= 36 && sheet.coverage.length - end <= 36 && gaps <= 8;
+    return { image, complete };
+  }
+
+  function structuredSheet(block, tasks, images, stats) {
+    for (const grid of block.querySelectorAll('[role="grid"], [role="table"], [role="treegrid"]')) {
+      const model = globalThis.feishuSheetTable.fromAccessibleGrid(grid);
+      if (model) return globalThis.feishuSheetTable.toTable(model);
+    }
+    for (const table of block.querySelectorAll("table")) {
+      if (table.closest('[aria-hidden="true"]') || !table.getBoundingClientRect().height ||
+          !table.rows.length || !table.innerText.trim()) continue;
+      const expected = Number(table.getAttribute("aria-rowcount"));
+      if (expected ? expected !== table.rows.length : block.querySelector("canvas")) continue;
+      if ([...table.rows].some((row, index) =>
+        row.hasAttribute("aria-rowindex") && Number(row.getAttribute("aria-rowindex")) !== index + 1)) continue;
+      const copy = readNode(table, tasks, images, stats);
+      if (copy) {
+        copy.setAttribute("data-export-sheet-table", "");
+        restoreGrid(copy);
+        return copy;
+      }
+    }
+    return null;
+  }
+
+  function downloadFilename(title, incomplete, date = new Date()) {
+    const stamp = [date.getFullYear(), date.getMonth() + 1, date.getDate(),
+      date.getHours(), date.getMinutes(), date.getSeconds()]
+      .map(value => String(value).padStart(2, "0")).join("");
+    const name = title.replace(/[<>:"/\\|?*\x00-\x1f]/g, "_").slice(0, 110);
+    return name + "_" + stamp + (incomplete ? " - 未完整.html" : ".html");
+  }
+
+  function readNode(source, pending, imageCache, stats, slotOwner, fixedHeader = false) {
     if (source.nodeType === Node.TEXT_NODE) return document.createTextNode(source.data);
     if (!(source instanceof Element) || source.matches(ignored)) return null;
     const computed = getComputedStyle(source);
-    if (computed.display === "none" || computed.visibility === "hidden" ||
-        computed.opacity === "0") return null;
+    if (!fixedHeader && (computed.display === "none" || computed.visibility === "hidden" ||
+        computed.opacity === "0")) return null;
 
     const svg = source.namespaceURI === svgNamespace;
     const tag = source.localName;
@@ -157,6 +288,7 @@
       document.createElement(tag === "canvas" ? "img" : htmlTags.has(tag) ? tag : "div");
 
     for (const property of properties) {
+      if (fixedHeader && property === "opacity") continue;
       const value = computed.getPropertyValue(property);
       if (value && !/url\s*\(/i.test(value)) target.style.setProperty(property, value);
     }
@@ -228,25 +360,40 @@
         });
       }
       for (const child of source.childNodes) {
-        const copy = readNode(child, pending, imageCache, stats, slotOwner);
+        const copy = readNode(child, pending, imageCache, stats, slotOwner, fixedHeader);
         if (copy) target.append(copy);
       }
       if (source.matches(".docx-table-block table.table")) {
+        const id = source.closest(".docx-table-block").dataset.blockId;
+        if (id) target.setAttribute("data-export-table", id);
         for (const row of stickyRows(source)) {
-          const copy = readNode(row, pending, imageCache, stats);
+          const copy = readNode(row, pending, imageCache, stats, null, true);
           if (copy) target.createTHead().append(copy);
         }
         restoreGrid(target);
       }
       if (source.matches(".docx-table-block")) {
-        target.style.maxWidth = "100%";
-        target.style.overflowX = "auto";
+        const table = target.querySelector("table");
+        if (table) target.replaceChildren(table);
+      }
+      if (source.matches(".docx-image-block")) {
+        for (const image of target.querySelectorAll("img")) {
+          const height = parseFloat(image.style.height);
+          for (let parent = image.parentElement; height && parent !== target; parent = parent.parentElement) {
+            if (Math.abs(parseFloat(parent.style.paddingTop) - height) < Math.max(4, height * 0.05)) {
+              parent.style.paddingTop = "0px";
+              break;
+            }
+          }
+          image.style.height = "auto";
+          image.style.maxWidth = "100%";
+        }
       }
     }
     return target;
   }
 
-  async function capture(progress = () => {}) {
+  async function capture(progress = () => {}, workbookOverride) {
     const root = document.querySelector(".docx-page-block .page-block-children");
     const scroller = root?.closest(".bear-web-x-container");
     const heading = document.querySelector(".docx-page-block h1.page-block-content");
@@ -263,13 +410,57 @@
     const frontStats = { images: 0, missingImages: 0 };
     const tablePositions = new Map();
     const blockPositions = new Map();
+    const pendingBlocks = new Set();
+    const loadedBlocks = new Set();
     const nested = new Map();
+    const sheets = new Map();
+    const tableRowsById = new Map();
+    const documentOrder = [];
+    const outline = new Set();
+    const seenHeadings = new Set();
     const liveBlock = key => root.querySelector('[data-block-id="' + CSS.escape(key) + '"]');
-    let bottomPasses = 0;
+    const deadline = Date.now() + 180000;
+    let stable = false;
+
+    function updateOutline() {
+      for (const item of document.querySelectorAll(".catalogue__list-item[data-source-level][data-id]")) {
+        if (Number(item.dataset.sourceLevel) > 0) outline.add(item.dataset.id);
+      }
+    }
+
+    function pendingOutline() {
+      return [...outline].filter(id => !seenHeadings.has(id)).length;
+    }
+
+    function readTableRows(block, viewport) {
+      for (const table of block.querySelectorAll("table.table")) {
+        const id = table.closest(".docx-table-block")?.dataset.blockId;
+        if (!id || !table.getBoundingClientRect().height) continue;
+        if (!tableRowsById.has(id)) tableRowsById.set(id, new Map());
+        const known = tableRowsById.get(id);
+        const tableTop = table.getBoundingClientRect().top;
+        for (const body of table.tBodies) {
+          for (const row of body.rows) {
+            const keys = [...row.cells].map(cell => cell.dataset.blockId).filter(Boolean);
+            const key = row.dataset.blockId || row.getAttribute("aria-rowindex") || keys[0];
+            const bounds = row.getBoundingClientRect();
+            if (!key || !bounds.height || bounds.bottom < viewport.top - 150 ||
+                bounds.top > viewport.bottom + 150) continue;
+            const value = row.innerText.trim().length;
+            if ((known.get(key)?.value ?? -1) >= value) continue;
+            const stats = { images: 0, missingImages: 0 };
+            const copy = readNode(row, imageTasks, images, stats);
+            if (copy) known.set(key, { offset: bounds.top - tableTop, value, copy, stats });
+          }
+        }
+      }
+    }
 
     function readWindow(top, retryKey) {
       const bottom = top + scroller.clientHeight;
-      const scrollerTop = scroller.getBoundingClientRect().top;
+      const viewport = scroller.getBoundingClientRect();
+      const scrollerTop = viewport.top;
+      const nearby = [];
       for (const block of root.querySelectorAll("[data-block-id]")) {
         const parentBlock = block.parentElement.closest("[data-block-id]");
         if (parentBlock && root.contains(parentBlock)) continue;
@@ -278,8 +469,33 @@
         if (!rect.height || y + rect.height < top - 250 || y > bottom + 250) continue;
 
         const key = block.dataset.blockId;
+        nearby.push(key);
         blockPositions.set(key, y);
+        const previewPending = Boolean(block.querySelector(".docx-block-loading-visible"));
+        const imagePending = block.dataset.blockType === "image" &&
+          ![...block.querySelectorAll("img")].some(image => image.complete && image.naturalWidth);
+        if (!previewPending && !imagePending) {
+          loadedBlocks.add(key);
+          pendingBlocks.delete(key);
+        } else if (!loadedBlocks.has(key)) {
+          pendingBlocks.add(key);
+        }
+        if (block.dataset.recordId && /^heading/.test(block.dataset.blockType || "") &&
+            block.innerText.trim()) seenHeadings.add(block.dataset.recordId);
         if (retryKey && retryKey !== key) continue;
+        if (block.matches(".docx-sheet-block, [data-block-type='sheet']")) {
+          const sheet = sheets.get(key) || {};
+          if (!sheet.table) {
+            const stats = { images: 0, missingImages: 0 };
+            const table = structuredSheet(block, imageTasks, images, stats);
+            if (table) Object.assign(sheet, { table, stats });
+            else sheet.frame = captureSheet(block, viewport, sheet.frame);
+          }
+          sheets.set(key, sheet);
+          blocks.set(key, { y, tableRows: 0, stats: { images: 0, missingImages: 0 } });
+          continue;
+        }
+        readTableRows(block, viewport);
         const wrappers = virtualChildren(block);
         for (const [index, wrapper] of wrappers.entries()) {
           const slot = key + ":" + index;
@@ -339,6 +555,16 @@
           return ready;
         }
       }
+      if (!retryKey) {
+        let next = null;
+        for (const key of nearby.reverse()) {
+          if (!documentOrder.includes(key)) {
+            if (next === null) documentOrder.push(key);
+            else documentOrder.splice(documentOrder.indexOf(next), 0, key);
+          }
+          next = key;
+        }
+      }
     }
 
     try {
@@ -350,31 +576,55 @@
       if (cover) cover.style.cssText = "display:block;width:100%;height:auto";
       front.cover = cover;
       front.heading = headingCopy;
-      const step = Math.max(150, Math.floor(scroller.clientHeight * 0.65));
-      // Scan back as well to pick up content that finished loading behind the first pass.
-      let reverse = false;
-      for (let position = 0; ; position = reverse ? Math.max(0, position - step) : position + step) {
-        scroller.scrollTo({ top: position, behavior: "instant" });
-        await nextRender();
-        const top = scroller.scrollTop;
-        const bottom = top + scroller.clientHeight;
-        readWindow(top);
-        const ratio = Math.min(1, bottom / scroller.scrollHeight);
-        progress(Math.min(99, Math.round(reverse ? 70 + (1 - ratio) * 30 : ratio * 70)));
-
-        if (reverse && top < 3) break;
-        if (!reverse && bottom >= scroller.scrollHeight - 3) {
-          bottomPasses++;
-          if (bottomPasses >= 2) {
-            reverse = true;
-            position = top;
+      const step = Math.max(100, Math.floor(scroller.clientHeight * 0.58));
+      let lastSignature = "";
+      let highestExtent = 0;
+      for (let pass = 0; pass < 4 && Date.now() < deadline; pass++) {
+        const reverse = pass % 2 === 1;
+        let endSince = 0;
+        let position = reverse ? scroller.scrollHeight : 0;
+        while (Date.now() < deadline) {
+          scroller.scrollTo({ top: position, behavior: "instant" });
+          await nextRender();
+          const top = scroller.scrollTop;
+          const bottom = top + scroller.clientHeight;
+          const extent = scroller.scrollHeight;
+          highestExtent = Math.max(highestExtent, extent);
+          const viewport = scroller.getBoundingClientRect();
+          const loading = [...root.querySelectorAll(".docx-block-loading-visible, [aria-busy='true']")]
+            .some(node => {
+              const bounds = node.getBoundingClientRect();
+              return bounds.height && bounds.bottom > viewport.top && bounds.top < viewport.bottom &&
+                getComputedStyle(node).visibility !== "hidden";
+            });
+          updateOutline();
+          readWindow(top);
+          const ratio = Math.min(1, bottom / extent);
+          progress(Math.min(98, Math.round(25 * (pass + (reverse ? 1 - ratio : ratio)))));
+          if (reverse && top < 3) break;
+          if (!reverse && bottom >= extent - 3) {
+            endSince ||= Date.now();
+            const settled = Date.now() - endSince;
+            if ((!loading && settled >= 1500) || settled >= 4500) break;
+          } else {
+            endSince = 0;
           }
-        } else {
-          bottomPasses = 0;
+          position = reverse ? Math.max(0, top - step) : top + step;
         }
+        const rows = [...tableRowsById.values()].reduce((count, table) => count + table.size, 0);
+        const painted = [...sheets.values()].reduce((count, sheet) =>
+          count + (sheet.table?.rows.length || sheet.frame?.coverage.reduce((sum, row) => sum + row, 0) || 0), 0);
+        const signature = [Math.round(scroller.scrollHeight / 4), blocks.size, rows, painted, seenHeadings.size,
+          [...nested.values()].reduce((count, children) => count + children.size, 0)].join(":");
+        if (pass > 0 && signature === lastSignature && !pendingOutline() && !pendingBlocks.size &&
+            scroller.scrollHeight + scroller.clientHeight >= highestExtent) {
+          stable = true;
+          break;
+        }
+        lastSignature = signature;
       }
       for (const [key, y] of blockPositions) {
-        if (blocks.has(key)) continue;
+        if (blocks.has(key) && !pendingBlocks.has(key)) continue;
         scroller.scrollTo({ top: y - scroller.clientHeight / 3, behavior: "instant" });
         await nextRender();
         await readWindow(scroller.scrollTop, key);
@@ -402,8 +652,47 @@
       scroller.scrollTo({ top: originalTop, behavior: "instant" });
     }
 
-    const ordered = [...blocks.values()].sort((a, b) => a.y - b.y);
+    const rank = new Map(documentOrder.map((id, index) => [id, index]));
+    const ordered = [...blocks.entries()].sort(([a, first], [b, second]) =>
+      rank.has(a) && rank.has(b) ? rank.get(a) - rank.get(b) : first.y - second.y
+    ).map(([, block]) => block);
     if (!ordered.length) throw new Error("正文未加载，请重试");
+    const sheetIds = [...sheets.keys()].sort((a, b) => (rank.get(a) ?? Infinity) - (rank.get(b) ?? Infinity));
+    const overrideKey = workbookOverride && sheetIds[workbookOverride.number - 1];
+    if (workbookOverride && !overrideKey) {
+      throw new Error("没有找到指定序号的嵌入电子表格，请核对页内序号");
+    }
+    let missingSheets = 0;
+    let structuredSheets = 0;
+    for (const [key, sheet] of sheets) {
+      const item = blocks.get(key);
+      item.copy = document.createElement("div");
+      item.copy.setAttribute("data-export-block", key);
+      const model = key === overrideKey ? workbookOverride.model : null;
+      const table = model ? globalThis.feishuSheetTable.toTable(model) : sheet.table;
+      if (table) {
+        item.copy.append(table);
+        structuredSheets++;
+        if (!model) item.stats = sheet.stats;
+        if (model?.noCachedFormulas) {
+          missingSheets++;
+          const note = document.createElement("p");
+          note.textContent = "工作表中有 " + model.noCachedFormulas + " 个公式单元格未保存计算结果。";
+          item.copy.append(note);
+        }
+      } else {
+        const { image, complete } = sheetImage(sheet.frame);
+        if (image) {
+          item.copy.append(image);
+          item.stats.images++;
+        }
+        if (!complete) missingSheets++;
+        const note = document.createElement("p");
+        note.textContent = complete ? "此电子表格以静态图片保存。" :
+          "此电子表格未能确认完整采集，请对照在线原文。";
+        item.copy.append(note);
+      }
+    }
     for (const item of ordered) {
       for (const wrapper of item.copy.querySelectorAll("[data-export-virtual]")) {
         const children = [...(nested.get(wrapper.getAttribute("data-export-virtual"))?.values() || [])]
@@ -414,7 +703,24 @@
           item.stats.missingImages += child.stats.missingImages;
         }
       }
+      for (const table of item.copy.querySelectorAll("[data-export-table]")) {
+        const rows = [...(tableRowsById.get(table.getAttribute("data-export-table"))?.values() || [])];
+        const body = table.tBodies[0];
+        if (!body || table.tBodies.length !== 1 || rows.length < body.rows.length ||
+            rows.reduce((sum, row) => sum + row.value, 0) < body.innerText.trim().length) continue;
+        rows.sort((a, b) => a.offset - b.offset);
+        body.replaceChildren(...rows.map(row => row.copy));
+        for (const row of rows) {
+          item.stats.missingImages += row.stats.missingImages;
+        }
+        restoreGrid(table);
+      }
     }
+    const missingImages = ordered.reduce((count, item) => count + item.stats.missingImages, frontStats.missingImages);
+    const missingBlocks = [...blockPositions.keys()].filter(key => !blocks.has(key) || pendingBlocks.has(key)).length;
+    const incomplete = !stable || pendingOutline() > 0 || missingSheets > 0 || missingImages > 0 ||
+      missingBlocks > 0 ||
+      [...tablePositions.keys()].some(key => !blocks.get(key)?.tableRows);
     const body = ordered.map(item => item.copy.outerHTML).join("\n");
     const html = '<!doctype html>\n<html lang="zh-CN"><head><meta charset="utf-8">' +
       '<meta name="viewport" content="width=device-width,initial-scale=1">' +
@@ -424,23 +730,27 @@
       'body{margin:0;background:#fff;color:#1f2329;font-family:system-ui,sans-serif}' +
       'main{box-sizing:content-box;margin:auto;padding:48px 24px;width:min(' + width + 'px,calc(100% - 48px));overflow-wrap:anywhere}' +
       'section{overflow-x:auto}img{max-width:100%}h1{font-size:32px;line-height:1.3;margin:0 0 24px}' +
+      '[data-export-sheet-table]{border-collapse:collapse;table-layout:fixed;max-width:100%;margin:12px 0}' +
+      '[data-export-sheet-table] td,[data-export-sheet-table] th{border:1px solid #9ca3af;padding:5px 8px;white-space:pre-wrap;text-align:center;vertical-align:middle}' +
+      '[data-export-sheet-table] th{background:#f0f1f2;font-weight:600}' +
       '</style></head><body>' + (front.cover?.getAttribute("src") ? front.cover.outerHTML : "") +
       '<main>' + (front.heading?.textContent.trim() ? front.heading.outerHTML :
-        '<h1>' + escape(title) + '</h1>') + '<section>' +
+        '<h1>' + escape(title) + '</h1>') +
+      (incomplete ? '<p role="alert">这份导出未能确认完整，请对照在线原文。</p>' : '') + '<section>' +
       body + '</section></main></body></html>';
 
     return {
-      html, title, blocks: ordered.length,
-      missingBlocks: [...blockPositions.keys()].filter(key => !blocks.has(key)).length,
+      html, title, blocks: ordered.length, incomplete, missingSheets, structuredSheets, missingHeadings: pendingOutline(),
+      missingBlocks,
       missingTables: [...tablePositions.keys()].filter(key => !blocks.get(key)?.tableRows).length,
       images: ordered.reduce((count, item) => count + item.stats.images, frontStats.images),
-      missingImages: ordered.reduce((count, item) => count + item.stats.missingImages, frontStats.missingImages),
+      missingImages,
       tables: ordered.reduce((count, item) => count + item.copy.querySelectorAll("table").length, 0)
     };
   }
 
   let busy = false;
-  async function download() {
+  async function download(workbookOverride) {
     if (busy) return;
     busy = true;
     const status = document.createElement("div");
@@ -450,11 +760,11 @@
     document.body.append(status);
     status.textContent = "正在读取正文…";
     try {
-      const result = await capture(percent => { status.textContent = "正在读取正文… " + percent + "%"; });
+      const result = await capture(percent => { status.textContent = "正在读取正文… " + percent + "%"; }, workbookOverride);
       const url = URL.createObjectURL(new Blob([result.html], { type: "text/html;charset=utf-8" }));
       const link = document.createElement("a");
       link.href = url;
-      link.download = result.title.replace(/[<>:"/\\|?*\x00-\x1f]/g, "_").slice(0, 120) + ".html";
+      link.download = downloadFilename(result.title, result.incomplete || result.missingImages);
       document.body.append(link);
       link.click();
       link.remove();
@@ -463,6 +773,9 @@
       if (result.missingBlocks) warnings.push(result.missingBlocks + " 个正文区块未加载");
       if (result.missingImages) warnings.push(result.missingImages + " 张图片无法内嵌");
       if (result.missingTables) warnings.push(result.missingTables + " 张表格未加载");
+      if (result.missingSheets) warnings.push(result.missingSheets + " 张电子表格未确认完整");
+      if (result.missingHeadings) warnings.push(result.missingHeadings + " 个目录章节未加载");
+      if (result.incomplete && !warnings.length) warnings.push("正文采集结果尚未稳定");
       status.textContent = ["已下载 HTML", ...warnings].join("，");
     } catch (error) {
       status.textContent = "导出失败：" + error.message;
@@ -472,5 +785,5 @@
     }
   }
 
-  globalThis.feishuHtmlExporter = { capture, download };
+  globalThis.feishuHtmlExporter = { capture, download, downloadFilename };
 })();
