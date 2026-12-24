@@ -15,7 +15,7 @@ async function startExport(tab, workbookOverride, expectedUrl) {
   }
   const target = { tabId: tab.id };
   const [injection] = await chrome.scripting.executeScript({
-    target, files: ["sheet-table.js", "exporter.js"]
+    target, files: ["sheet-table.js", "sheet-canvas.js", "exporter.js"]
   });
   await chrome.scripting.executeScript({
     target: { tabId: tab.id, documentIds: [injection.documentId] },

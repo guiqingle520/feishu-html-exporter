@@ -1,5 +1,6 @@
 (() => {
-  if (globalThis.feishuHtmlExporter) return;
+  const version = "0.1.8";
+  if (globalThis.feishuHtmlExporter?.version === version) return;
 
   const properties = [
     "color", "background-color", "font-family", "font-size", "font-weight",
@@ -419,8 +420,41 @@
     const outline = new Set();
     const seenHeadings = new Set();
     const liveBlock = key => root.querySelector('[data-block-id="' + CSS.escape(key) + '"]');
-    const deadline = Date.now() + 180000;
+    const deadline = performance.now() + 180000;
+    let hiddenAt = document.hidden ? performance.now() : null;
+    let pausedTime = 0;
+    let pauses = hiddenAt === null ? 0 : 1;
     let stable = false;
+
+    function visibilityChanged() {
+      if (document.hidden && hiddenAt === null) {
+        hiddenAt = performance.now();
+        pauses++;
+        progress(null);
+      } else if (!document.hidden && hiddenAt !== null) {
+        pausedTime += performance.now() - hiddenAt;
+        hiddenAt = null;
+      }
+    }
+
+    const activeNow = () => (hiddenAt ?? performance.now()) - pausedTime;
+
+    async function waitForVisible() {
+      while (document.hidden) {
+        progress(null);
+        await new Promise(resolve => document.addEventListener("visibilitychange", resolve, { once: true }));
+      }
+    }
+
+    async function scrollAndRender(position) {
+      do {
+        await waitForVisible();
+        const pausesBeforeScroll = pauses;
+        scroller.scrollTo({ top: position, behavior: "instant" });
+        await nextRender();
+        if (!document.hidden && pausesBeforeScroll === pauses) return;
+      } while (true);
+    }
 
     function updateOutline() {
       for (const item of document.querySelectorAll(".catalogue__list-item[data-source-level][data-id]")) {
@@ -567,9 +601,9 @@
       }
     }
 
+    document.addEventListener("visibilitychange", visibilityChanged);
     try {
-      scroller.scrollTo({ top: 0, behavior: "instant" });
-      await nextRender();
+      await scrollAndRender(0);
       const coverSource = document.querySelector(".doc-cover-image");
       const cover = coverSource && readNode(coverSource, imageTasks, images, frontStats);
       const headingCopy = readNode(heading, imageTasks, images, frontStats);
@@ -579,13 +613,12 @@
       const step = Math.max(100, Math.floor(scroller.clientHeight * 0.58));
       let lastSignature = "";
       let highestExtent = 0;
-      for (let pass = 0; pass < 4 && Date.now() < deadline; pass++) {
+      for (let pass = 0; pass < 4 && activeNow() < deadline; pass++) {
         const reverse = pass % 2 === 1;
         let endSince = 0;
         let position = reverse ? scroller.scrollHeight : 0;
-        while (Date.now() < deadline) {
-          scroller.scrollTo({ top: position, behavior: "instant" });
-          await nextRender();
+        while (activeNow() < deadline) {
+          await scrollAndRender(position);
           const top = scroller.scrollTop;
           const bottom = top + scroller.clientHeight;
           const extent = scroller.scrollHeight;
@@ -603,8 +636,8 @@
           progress(Math.min(98, Math.round(25 * (pass + (reverse ? 1 - ratio : ratio)))));
           if (reverse && top < 3) break;
           if (!reverse && bottom >= extent - 3) {
-            endSince ||= Date.now();
-            const settled = Date.now() - endSince;
+            endSince ||= activeNow();
+            const settled = activeNow() - endSince;
             if ((!loading && settled >= 1500) || settled >= 4500) break;
           } else {
             endSince = 0;
@@ -625,30 +658,29 @@
       }
       for (const [key, y] of blockPositions) {
         if (blocks.has(key) && !pendingBlocks.has(key)) continue;
-        scroller.scrollTo({ top: y - scroller.clientHeight / 3, behavior: "instant" });
-        await nextRender();
+        await scrollAndRender(y - scroller.clientHeight / 3);
         await readWindow(scroller.scrollTop, key);
       }
       for (const [key, y] of tablePositions) {
         if (blocks.get(key)?.tableRows) continue;
-        scroller.scrollTo({ top: y - scroller.clientHeight / 3, behavior: "instant" });
-        await nextRender();
-        await nextRender();
+        await scrollAndRender(y - scroller.clientHeight / 3);
         readWindow(scroller.scrollTop);
       }
       await Promise.all(imageTasks);
       for (const [key, block] of blocks) {
         if (!block.stats.missingImages) continue;
-        scroller.scrollTo({ top: block.y - scroller.clientHeight / 3, behavior: "instant" });
-        await nextRender();
+        await scrollAndRender(block.y - scroller.clientHeight / 3);
         const visibleImages = [...(liveBlock(key)?.querySelectorAll("img") || [])];
         await Promise.race([
           Promise.allSettled(visibleImages.map(image => image.decode())),
           new Promise(resolve => setTimeout(resolve, 1500))
         ]);
+        await waitForVisible();
         await readWindow(scroller.scrollTop, key);
       }
+      await waitForVisible();
     } finally {
+      document.removeEventListener("visibilitychange", visibilityChanged);
       scroller.scrollTo({ top: originalTop, behavior: "instant" });
     }
 
@@ -664,11 +696,14 @@
     }
     let missingSheets = 0;
     let structuredSheets = 0;
+    let imageSheets = 0;
     for (const [key, sheet] of sheets) {
       const item = blocks.get(key);
       item.copy = document.createElement("div");
       item.copy.setAttribute("data-export-block", key);
-      const model = key === overrideKey ? workbookOverride.model : null;
+      const fallback = !sheet.table && key !== overrideKey ? sheetImage(sheet.frame) : null;
+      const model = key === overrideKey ? workbookOverride.model :
+        (fallback?.complete ? globalThis.feishuSheetCanvas.fromCanvas(sheet.frame.canvas) : null);
       const table = model ? globalThis.feishuSheetTable.toTable(model) : sheet.table;
       if (table) {
         item.copy.append(table);
@@ -681,10 +716,11 @@
           item.copy.append(note);
         }
       } else {
-        const { image, complete } = sheetImage(sheet.frame);
+        const { image, complete } = fallback;
         if (image) {
           item.copy.append(image);
           item.stats.images++;
+          imageSheets++;
         }
         if (!complete) missingSheets++;
         const note = document.createElement("p");
@@ -718,12 +754,20 @@
     }
     const missingImages = ordered.reduce((count, item) => count + item.stats.missingImages, frontStats.missingImages);
     const missingBlocks = [...blockPositions.keys()].filter(key => !blocks.has(key) || pendingBlocks.has(key)).length;
-    const incomplete = !stable || pendingOutline() > 0 || missingSheets > 0 || missingImages > 0 ||
-      missingBlocks > 0 ||
-      [...tablePositions.keys()].some(key => !blocks.get(key)?.tableRows);
+    const missingHeadings = pendingOutline();
+    const missingTables = [...tablePositions.keys()].filter(key => !blocks.get(key)?.tableRows).length;
+    const diagnostics = [];
+    if (!stable) diagnostics.push("正文扫描尚未稳定");
+    if (missingHeadings) diagnostics.push(missingHeadings + " 个目录章节未读到");
+    if (missingBlocks) diagnostics.push(missingBlocks + " 个区块未加载");
+    if (missingTables) diagnostics.push(missingTables + " 张表格未加载");
+    if (missingSheets) diagnostics.push(missingSheets + " 张电子表格未确认完整");
+    if (missingImages) diagnostics.push(missingImages + " 张图片未内嵌");
+    const incomplete = diagnostics.length > 0;
     const body = ordered.map(item => item.copy.outerHTML).join("\n");
     const html = '<!doctype html>\n<html lang="zh-CN"><head><meta charset="utf-8">' +
       '<meta name="viewport" content="width=device-width,initial-scale=1">' +
+      '<meta name="generator" content="Feishu HTML Exporter ' + version + '">' +
       '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; ' +
       'img-src data:; style-src \'unsafe-inline\'; base-uri \'none\'; form-action \'none\'">' +
       '<title>' + escape(title) + '</title><style>' +
@@ -736,13 +780,14 @@
       '</style></head><body>' + (front.cover?.getAttribute("src") ? front.cover.outerHTML : "") +
       '<main>' + (front.heading?.textContent.trim() ? front.heading.outerHTML :
         '<h1>' + escape(title) + '</h1>') +
-      (incomplete ? '<p role="alert">这份导出未能确认完整，请对照在线原文。</p>' : '') + '<section>' +
+      (incomplete ? '<p role="alert">这份导出未能确认完整。已读取 ' + ordered.length + ' 个区块。' +
+        escape(diagnostics.join("，")) + '。</p>' : '') + '<section>' +
       body + '</section></main></body></html>';
 
     return {
-      html, title, blocks: ordered.length, incomplete, missingSheets, structuredSheets, missingHeadings: pendingOutline(),
+      html, title, blocks: ordered.length, incomplete, missingSheets, structuredSheets, imageSheets,
+      missingHeadings, missingTables, pauses,
       missingBlocks,
-      missingTables: [...tablePositions.keys()].filter(key => !blocks.get(key)?.tableRows).length,
       images: ordered.reduce((count, item) => count + item.stats.images, frontStats.images),
       missingImages,
       tables: ordered.reduce((count, item) => count + item.copy.querySelectorAll("table").length, 0)
@@ -760,7 +805,10 @@
     document.body.append(status);
     status.textContent = "正在读取正文…";
     try {
-      const result = await capture(percent => { status.textContent = "正在读取正文… " + percent + "%"; }, workbookOverride);
+      const result = await capture(percent => {
+        status.textContent = percent === null ? "已暂停，请回到当前飞书标签页继续导出" :
+          "正在读取正文… " + percent + "%";
+      }, workbookOverride);
       const url = URL.createObjectURL(new Blob([result.html], { type: "text/html;charset=utf-8" }));
       const link = document.createElement("a");
       link.href = url;
@@ -776,6 +824,7 @@
       if (result.missingSheets) warnings.push(result.missingSheets + " 张电子表格未确认完整");
       if (result.missingHeadings) warnings.push(result.missingHeadings + " 个目录章节未加载");
       if (result.incomplete && !warnings.length) warnings.push("正文采集结果尚未稳定");
+      if (result.imageSheets) warnings.push(result.imageSheets + " 张电子表格以图片保存");
       status.textContent = ["已下载 HTML", ...warnings].join("，");
     } catch (error) {
       status.textContent = "导出失败：" + error.message;
@@ -785,5 +834,5 @@
     }
   }
 
-  globalThis.feishuHtmlExporter = { capture, download, downloadFilename };
+  globalThis.feishuHtmlExporter = { version, capture, download, downloadFilename };
 })();
