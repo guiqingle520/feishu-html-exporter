@@ -145,6 +145,7 @@
   }
 
   function boardDrawingBounds(pixels, width, height) {
+    // A common color in all four corners provides a background for measuring the drawing.
     const colors = new Uint32Array(pixels.buffer, pixels.byteOffset, pixels.byteLength / 4);
     const background = colors[0];
     if (colors[width - 1] !== background || colors[colors.length - width] !== background ||
@@ -186,6 +187,7 @@
       const bounds = boardDrawingBounds(pixels, canvas.width, canvas.height);
       let output = canvas;
       if (preview) {
+        // A complete redraw should grow on both axes, preserve the drawing's proportions, and leave a margin.
         if (!bounds) return null;
         const widthGain = bounds.width / preview.boardBounds.width;
         const heightGain = bounds.height / preview.boardBounds.height;
@@ -227,6 +229,7 @@
       return rect.height && rect.bottom > viewport.top && rect.top < viewport.bottom;
     });
     const selected = candidates.filter(block => block.querySelector(".whiteboard-block_container__selected"));
+    // A unique match gives capture() the block ID it needs to reopen the same board.
     const board = selected.length === 1 ? selected[0] : candidates.length === 1 ? candidates[0] : null;
     return board ? { key: board.dataset.blockId, viewer, close } : null;
   }
@@ -423,6 +426,7 @@
           const snapshot = entry.snapshot;
           entry.snapshot = null;
           if (result && snapshot) snapshot.width = 0;
+          // Prefer the original bytes and encode the saved pixels only for the fallback.
           const embedded = result || await encodeImage(snapshot);
           if (!embedded) imageCache.delete(url);
           return embedded;
@@ -581,7 +585,7 @@
       if (scale < 1.25) return;
       const style = preview.getAttribute("style");
       try {
-        // Let the board redraw on a larger backing canvas while keeping its on-screen size.
+        // A larger layout box triggers a native redraw. The inverse transform preserves the visible size.
         preview.style.setProperty("width", Math.round(layoutWidth * scale) + "px", "important");
         preview.style.setProperty("height", Math.round(layoutHeight * scale) + "px", "important");
         preview.style.setProperty("transform-origin", "0 0", "important");
@@ -591,6 +595,7 @@
           return layer && layer.width >= width * 1.25 && layer.height >= height * 1.25;
         });
         if (!redrawn) return;
+        // The backing canvas can resize before the new drawing has been painted.
         await nextRender();
         if (!preview.isConnected || document.querySelector(boardViewerSelector)) return;
         const sharper = boardImage(preview, item);
@@ -825,7 +830,8 @@
         if (pass === 0) {
           firstPassChanged ||= firstPassObserver.takeRecords().length > 0;
           firstPassObserver.disconnect();
-          // Keep the reverse pass for recycled DOM, virtual children, and tables with their own loading.
+          // A settled, unchanged first pass can finish early after it captures all mounted blocks.
+          // Recycled DOM, virtual children, and tables still need the reverse pass.
           if (firstPassSettled && !firstPassChanged && mountedBlocks.size &&
               !tablePositions.size && !sheets.size && !nested.size && !pendingOutline() &&
               !pendingBlocks.size && [...mountedBlocks].every(key => blocks.has(key))) {
@@ -847,6 +853,7 @@
       }
       await Promise.all(imageTasks);
       imageTasks.length = 0;
+      // Measure the retry budget in visible time, with the clock paused while the tab is hidden.
       const retryDeadline = activeNow() + 30000;
       for (let retryPass = 0; retryPass < 2 && activeNow() < retryDeadline; retryPass++) {
         const retryPositions = [...blockPositions].filter(([key]) => {
@@ -860,6 +867,7 @@
           const firstY = retryPositions[i][1];
           const height = scroller.clientHeight;
           const keys = new Set();
+          // Retry nearby block starts in one view and leave room for each block to render.
           while (i < retryPositions.length && retryPositions[i][1] <= firstY + height / 2) {
             keys.add(retryPositions[i++][0]);
           }
@@ -883,6 +891,7 @@
         await Promise.all(imageTasks);
         imageTasks.length = 0;
       }
+      // Redraw whiteboards after the scroll passes so those passes use the original layout.
       const boardDeadline = activeNow() + 30000;
       for (const [key, item] of blocks) {
         if (activeNow() >= boardDeadline) break;
@@ -922,6 +931,7 @@
       const item = blocks.get(key);
       item.copy = document.createElement("div");
       item.copy.setAttribute("data-export-block", key);
+      // Try a structured table first and encode the composed canvas only for the image fallback.
       const coverage = !sheet.table && key !== overrideKey ? sheetCoverage(sheet.frame) : null;
       const model = key === overrideKey ? workbookOverride.model :
         (coverage?.complete ? globalThis.feishuSheetCanvas.fromCanvas(sheet.frame.canvas) : null);
