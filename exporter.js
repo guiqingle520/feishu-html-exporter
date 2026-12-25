@@ -491,6 +491,7 @@
     const blockPositions = new Map();
     const pendingBlocks = new Set();
     const loadedBlocks = new Set();
+    const whiteboards = new Set();
     const nested = new Map();
     const sheets = new Map();
     const tableRowsById = new Map();
@@ -648,7 +649,7 @@
       }
     }
 
-    function readWindow(top, retryKeys, mountedBlocks) {
+    function readWindow(top, retryKeys, mountedBlocks, readyBoards) {
       // Reuse captures only while this window's DOM and pixels are current.
       images.rows = new WeakMap();
       images.canvases = new WeakMap();
@@ -738,7 +739,8 @@
         let copy;
         let boardBounds;
         if (block.matches(".docx-whiteboard-block")) {
-          const board = boardImage(block);
+          whiteboards.add(key);
+          const board = readyBoards?.get(key) || boardImage(block);
           if (board) {
             copy = board.image;
             boardBounds = board.bounds;
@@ -916,7 +918,24 @@
             ]);
           }
           await waitForVisible();
-          readWindow(scroller.scrollTop, keys);
+          const waitingBoards = new Set([...keys].filter(key => whiteboards.has(key) &&
+            !blocks.get(key)?.copy?.getAttribute("src")));
+          const readyBoards = new Map();
+          if (waitingBoards.size) {
+            // A mounted canvas can still be blank while Feishu paints the preview.
+            await waitForBoard(() => {
+              if (activeNow() >= retryDeadline) return true;
+              for (const key of waitingBoards) {
+                const block = liveBlock(key);
+                const board = block && boardImage(block);
+                if (!board) continue;
+                readyBoards.set(key, board);
+                waitingBoards.delete(key);
+              }
+              return waitingBoards.size === 0;
+            });
+          }
+          readWindow(scroller.scrollTop, keys, null, readyBoards);
           if (imageTasks.length >= 32) {
             await Promise.all(imageTasks);
             imageTasks.length = 0;
