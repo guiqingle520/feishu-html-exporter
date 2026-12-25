@@ -278,6 +278,22 @@
     return name + "_" + stamp + (incomplete ? " - 未完整.html" : ".html");
   }
 
+  function onlineEmbed(kind, title) {
+    const bitable = kind === "bitable";
+    const note = document.createElement("p");
+    note.setAttribute("data-export-online-embed", kind);
+    note.textContent = (title || (bitable ? "多维表格" : "嵌入组件")) + " · ";
+    const link = document.createElement("a");
+    const original = new URL(location.href);
+    original.search = "";
+    original.hash = "";
+    link.href = original.href;
+    link.rel = "noreferrer noopener";
+    link.textContent = "在飞书原文中查看";
+    note.append(link);
+    return note;
+  }
+
   function readNode(source, pending, imageCache, stats, slotOwner, fixedHeader = false, tableBodyStats = null) {
     if (source.nodeType === Node.TEXT_NODE) return document.createTextNode(source.data);
     if (!(source instanceof Element) || source.matches(ignored)) return null;
@@ -292,6 +308,11 @@
     const computed = getComputedStyle(source);
     if (!fixedHeader && (computed.display === "none" || computed.visibility === "hidden" ||
         computed.opacity === "0")) return null;
+    if (source.matches(".docx-isv-block, [data-block-type='isv']")) return onlineEmbed("component");
+    if (source.matches(".docx-base_refer-block, [data-block-type='base_refer']")) {
+      const title = source.querySelector(".toolbar-embedded-doc-title")?.textContent.trim();
+      return structuredSheet(source, pending, imageCache, stats) || onlineEmbed("bitable", title);
+    }
 
     const svg = source.namespaceURI === svgNamespace;
     const tag = source.localName;
@@ -1078,6 +1099,9 @@
     if (missingImages) diagnostics.push(missingImages + " 张图片未内嵌");
     const incomplete = diagnostics.length > 0;
     const tables = ordered.reduce((count, item) => count + item.copy.querySelectorAll("table").length, 0);
+    const onlineEmbeds = ordered.reduce((count, { copy }) => count +
+      copy.querySelectorAll("[data-export-online-embed]").length +
+      Number(copy.hasAttribute("data-export-online-embed")), 0);
     const rules = compactStyles(ordered, front);
     const head = '<!doctype html>\n<html lang="zh-CN"><head><meta charset="utf-8">' +
       '<meta name="viewport" content="width=device-width,initial-scale=1">' +
@@ -1088,6 +1112,7 @@
       'body{margin:0;background:#fff;color:#1f2329;font-family:system-ui,sans-serif}' +
       'main{box-sizing:content-box;margin:auto;padding:48px 24px;width:min(' + width + 'px,calc(100% - 48px));overflow-wrap:anywhere}' +
       'section{overflow-x:auto}img{max-width:100%}h1{font-size:32px;line-height:1.3;margin:0 0 24px}' +
+      '[data-export-online-embed]{margin:8px 0;padding:12px;border:1px solid #d9dce1;border-radius:8px;color:#526071;overflow-wrap:anywhere}' +
       '[data-export-sheet-table]{border-collapse:collapse;table-layout:fixed;max-width:100%;margin:12px 0}' +
       '[data-export-sheet-table] td,[data-export-sheet-table] th{border:1px solid #9ca3af;padding:5px 8px;white-space:pre-wrap;text-align:center;vertical-align:middle}' +
       '[data-export-sheet-table] th{background:#f0f1f2;font-weight:600}';
@@ -1132,7 +1157,7 @@
       missingBlocks,
       images: ordered.reduce((count, item) => count + item.stats.images, frontStats.images),
       missingImages,
-      tables
+      tables, onlineEmbeds
     };
   }
 
@@ -1144,6 +1169,7 @@
   async function download(workbookOverride) {
     if (busy) return;
     busy = true;
+    const started = performance.now();
     exportStatus?.remove();
     const status = document.createElement("div");
     status.setAttribute("data-feishu-export-status", "");
@@ -1158,6 +1184,8 @@
     const estimate = document.createElement("div");
     estimate.style.cssText = memory.style.cssText;
     estimate.title = "仅包含图片缓存、图片回退画布和 HTML Blob 的逻辑大小";
+    const elapsed = document.createElement("div");
+    elapsed.style.cssText = memory.style.cssText;
     const close = document.createElement("button");
     close.type = "button";
     close.textContent = "关闭";
@@ -1168,7 +1196,7 @@
       if (exportStatus === status) exportStatus = null;
     }
     close.addEventListener("click", dismissStatus);
-    status.append(message, memory, estimate, close);
+    status.append(message, memory, estimate, elapsed, close);
     document.body.append(status);
     exportStatus = status;
 
@@ -1181,7 +1209,9 @@
         this.peak = Math.max(this.peak, this.bytes);
       }
     };
-    function updateMemory(finished = false) {
+    function updateStatus(finished = false) {
+      const seconds = ((performance.now() - started) / 1000).toFixed(1);
+      elapsed.textContent = (finished ? "本次导出耗时 " : "已用时 ") + seconds + " 秒";
       const bytes = performance.memory?.usedJSHeapSize;
       const current = Number.isFinite(bytes) && bytes >= 0 ? bytes : null;
       if (current !== null) peak = Math.max(peak ?? 0, current);
@@ -1194,8 +1224,8 @@
       if (estimate.textContent !== estimateReading) estimate.textContent = estimateReading;
     }
 
-    updateMemory();
-    const memoryTimer = setInterval(updateMemory, 1000);
+    updateStatus();
+    const statusTimer = setInterval(updateStatus, 1000);
     try {
       const result = await capture(percent => {
         message.textContent = percent === null ? "已暂停，请回到当前飞书标签页继续导出" :
@@ -1217,12 +1247,13 @@
       if (result.missingHeadings) warnings.push(result.missingHeadings + " 个目录章节未加载");
       if (result.incomplete && !warnings.length) warnings.push("正文采集结果尚未稳定");
       if (result.imageSheets) warnings.push(result.imageSheets + " 张电子表格以图片保存");
+      if (result.onlineEmbeds) warnings.push(result.onlineEmbeds + " 处嵌入内容需在线查看");
       message.textContent = ["已下载 HTML", ...warnings].join("，");
     } catch (error) {
       message.textContent = "导出失败：" + error.message;
     } finally {
-      clearInterval(memoryTimer);
-      updateMemory(true);
+      clearInterval(statusTimer);
+      updateStatus(true);
       close.hidden = false;
       setTimeout(dismissStatus, 5000);
       busy = false;
