@@ -340,14 +340,30 @@
           entry.snapshot = null;
           if (result && snapshot) snapshot.width = 0;
           // Prefer the original bytes and encode the saved pixels only for the fallback.
-          const embedded = result || await encodeImage(snapshot);
+          let embedded;
+          try {
+            embedded = result || await encodeImage(snapshot);
+          } finally {
+            imageCache.memory?.add(-(entry.snapshotBytes ?? 0));
+          }
+          if (embedded && imageCache.memory) {
+            // Cached raster data URLs are ASCII. Count one byte per character.
+            imageCache.cachedBytes += embedded.length;
+            imageCache.memory.add(embedded.length);
+          }
           if (!embedded) imageCache.entries.delete(url);
           return embedded;
         });
         imageCache.entries.set(url, entry);
       }
       // Keep the rendered pixels before the editor can recycle the source.
-      if (image && !entry.settled && !entry.snapshot) entry.snapshot = snapshotImage(image);
+      if (image && !entry.settled && !entry.snapshot) {
+        entry.snapshot = snapshotImage(image);
+        if (entry.snapshot && imageCache.memory) {
+          entry.snapshotBytes = entry.snapshot.width * entry.snapshot.height * 4;
+          imageCache.memory.add(entry.snapshotBytes);
+        }
+      }
       pending.push(entry.data.then(result => {
         if (result) { apply(result); bumpStats(stats, "images"); }
         else bumpStats(stats, "missingImages");
@@ -419,7 +435,7 @@
     return target;
   }
 
-  async function capture(progress = () => {}, workbookOverride) {
+  async function capture(progress = () => {}, workbookOverride, memory) {
     const started = performance.now();
     const root = document.querySelector(".docx-page-block .page-block-children");
     const scroller = root?.closest(".bear-web-x-container");
@@ -437,7 +453,7 @@
     const blocks = new Map();
     const images = {
       entries: new Map(), fetch: limitConcurrency(6), rows: new WeakMap(),
-      rowFallbacks: new WeakMap(), canvases: new WeakMap()
+      rowFallbacks: new WeakMap(), canvases: new WeakMap(), memory, cachedBytes: 0
     };
     const imageTasks = [];
     const front = {};
@@ -1024,19 +1040,28 @@
       (incomplete ? '<p role="alert">这份导出未能确认完整。已读取 ' + ordered.length + ' 个区块。' +
         escape(diagnostics.join("，")) + '。</p>' : '') + '<section>';
     images.entries.clear();
+    memory?.add(-images.cachedBytes);
     nested.clear();
     tableRowsById.clear();
     const parts = [head];
     for (const rule of rules) parts.push(rule);
     parts.push(bodyStart);
+    let chunkBytes = 0;
     for (const [index, item] of ordered.entries()) {
       if (index) parts.push("\n");
-      parts.push(new Blob([item.copy.outerHTML]));
+      const chunk = new Blob([item.copy.outerHTML]);
+      parts.push(chunk);
+      if (memory) {
+        chunkBytes += chunk.size;
+        memory.add(chunk.size);
+      }
       item.copy = null;
     }
     parts.push('</section></main></body></html>');
 
     const blob = new Blob(parts, { type: "text/html;charset=utf-8" });
+    // The output Blob represents the same payload as its chunks.
+    memory?.add(blob.size - chunkBytes);
     return {
       blob,
       timings: {
@@ -1073,6 +1098,9 @@
     message.textContent = "正在读取正文…";
     const memory = document.createElement("div");
     memory.style.cssText = "margin-top:6px;font-size:13px;font-variant-numeric:tabular-nums";
+    const estimate = document.createElement("div");
+    estimate.style.cssText = memory.style.cssText;
+    estimate.title = "仅包含图片缓存、图片回退画布和 HTML Blob 的逻辑大小";
     const close = document.createElement("button");
     close.type = "button";
     close.textContent = "关闭";
@@ -1082,11 +1110,19 @@
       status.remove();
       exportStatus = null;
     });
-    status.append(message, memory, close);
+    status.append(message, memory, estimate, close);
     document.body.append(status);
     exportStatus = status;
 
     let peak = null;
+    const buffers = {
+      bytes: 0,
+      peak: 0,
+      add(bytes) {
+        this.bytes += bytes;
+        this.peak = Math.max(this.peak, this.bytes);
+      }
+    };
     function updateMemory(finished = false) {
       const bytes = performance.memory?.usedJSHeapSize;
       const current = Number.isFinite(bytes) && bytes >= 0 ? bytes : null;
@@ -1094,6 +1130,10 @@
       const reading = heapLabel + " · " + (finished ? "结束时 " : "当前 ") + formatHeap(current) +
         " · 采样峰值 " + formatHeap(peak);
       if (memory.textContent !== reading) memory.textContent = reading;
+      const estimateReading = "导出器缓冲区估算（部分） · " +
+        (finished ? "结束时 " : "当前 ") + formatHeap(buffers.bytes) +
+        " · 峰值 " + formatHeap(buffers.peak);
+      if (estimate.textContent !== estimateReading) estimate.textContent = estimateReading;
     }
 
     updateMemory();
@@ -1102,7 +1142,7 @@
       const result = await capture(percent => {
         message.textContent = percent === null ? "已暂停，请回到当前飞书标签页继续导出" :
           "正在读取正文… " + percent + "%";
-      }, workbookOverride);
+      }, workbookOverride, buffers);
       const url = URL.createObjectURL(result.blob);
       const link = document.createElement("a");
       link.href = url;
