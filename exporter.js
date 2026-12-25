@@ -1,5 +1,5 @@
 (() => {
-  const version = "0.1.11";
+  const version = "0.1.12";
   if (globalThis.feishuHtmlExporter?.version === version) return;
 
   const properties = [
