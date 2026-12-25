@@ -1054,19 +1054,53 @@
     };
   }
 
+  const heapLabel = "共享 JS 堆（含飞书页面）";
+  const formatHeap = bytes => bytes === null ? "不可用" : (bytes / 1048576).toFixed(1) + " MiB";
   let busy = false;
+  let exportStatus;
+
   async function download(workbookOverride) {
     if (busy) return;
     busy = true;
+    exportStatus?.remove();
     const status = document.createElement("div");
-    status.setAttribute("role", "status");
+    status.setAttribute("data-feishu-export-status", "");
     status.style.cssText = "position:fixed;bottom:24px;right:24px;z-index:2147483647;" +
-      "padding:12px 16px;border-radius:8px;color:white;background:#202124;font:14px system-ui";
+      "max-width:calc(100vw - 48px);box-sizing:border-box;padding:12px 16px;" +
+      "border-radius:8px;color:white;background:#202124;font:14px system-ui";
+    const message = document.createElement("div");
+    message.setAttribute("role", "status");
+    message.textContent = "正在读取正文…";
+    const memory = document.createElement("div");
+    memory.style.cssText = "margin-top:6px;font-size:13px;font-variant-numeric:tabular-nums";
+    const close = document.createElement("button");
+    close.type = "button";
+    close.textContent = "关闭";
+    close.hidden = true;
+    close.style.marginTop = "8px";
+    close.addEventListener("click", () => {
+      status.remove();
+      exportStatus = null;
+    });
+    status.append(message, memory, close);
     document.body.append(status);
-    status.textContent = "正在读取正文…";
+    exportStatus = status;
+
+    let peak = null;
+    function updateMemory(finished = false) {
+      const bytes = performance.memory?.usedJSHeapSize;
+      const current = Number.isFinite(bytes) && bytes >= 0 ? bytes : null;
+      if (current !== null) peak = Math.max(peak ?? 0, current);
+      const reading = heapLabel + " · " + (finished ? "结束时 " : "当前 ") + formatHeap(current) +
+        " · 采样峰值 " + formatHeap(peak);
+      if (memory.textContent !== reading) memory.textContent = reading;
+    }
+
+    updateMemory();
+    const memoryTimer = setInterval(updateMemory, 1000);
     try {
       const result = await capture(percent => {
-        status.textContent = percent === null ? "已暂停，请回到当前飞书标签页继续导出" :
+        message.textContent = percent === null ? "已暂停，请回到当前飞书标签页继续导出" :
           "正在读取正文… " + percent + "%";
       }, workbookOverride);
       const url = URL.createObjectURL(result.blob);
@@ -1085,12 +1119,14 @@
       if (result.missingHeadings) warnings.push(result.missingHeadings + " 个目录章节未加载");
       if (result.incomplete && !warnings.length) warnings.push("正文采集结果尚未稳定");
       if (result.imageSheets) warnings.push(result.imageSheets + " 张电子表格以图片保存");
-      status.textContent = ["已下载 HTML", ...warnings].join("，");
+      message.textContent = ["已下载 HTML", ...warnings].join("，");
     } catch (error) {
-      status.textContent = "导出失败：" + error.message;
+      message.textContent = "导出失败：" + error.message;
     } finally {
+      clearInterval(memoryTimer);
+      updateMemory(true);
+      close.hidden = false;
       busy = false;
-      setTimeout(() => status.remove(), 5000);
     }
   }
 
