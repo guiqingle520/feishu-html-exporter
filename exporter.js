@@ -49,6 +49,80 @@
   const escape = value => String(value).replace(/[&<>"']/g, c =>
     ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
 
+  function waitForScrollRender(root) {
+    return new Promise(resolve => {
+      const started = performance.now();
+      let lastChange = started;
+      let frame;
+      const observer = new MutationObserver(() => { lastChange = performance.now(); });
+      const finish = () => {
+        observer.disconnect();
+        cancelAnimationFrame(frame);
+        clearTimeout(timeout);
+        resolve();
+      };
+      const check = now => {
+        if (now - started >= 120 && now - lastChange >= 80 &&
+            !root.querySelector(".docx-block-loading-visible, [aria-busy='true']")) {
+          finish();
+        } else {
+          frame = requestAnimationFrame(check);
+        }
+      };
+      observer.observe(root, { childList: true, characterData: true, attributes: true, subtree: true });
+      const timeout = setTimeout(finish, 240);
+      frame = requestAnimationFrame(check);
+    });
+  }
+
+  function compactStyles(ordered, front) {
+    const groups = new Map();
+    for (const root of [front.cover, front.heading, ...ordered.map(item => item.copy)]) {
+      if (!root) continue;
+      for (const node of [root, ...root.querySelectorAll("[style]")]) {
+        const style = node.getAttribute("style");
+        // Keep embedded images and unusual CSS tokens in their original attributes.
+        if (!style || /[<>{}]|url\s*\(/i.test(style)) continue;
+        const group = groups.get(style);
+        if (group) group.push(node);
+        else groups.set(style, [node]);
+      }
+    }
+    const rules = [];
+    for (const [style, nodes] of groups) {
+      if (nodes.length < 3 || style.length < 64) continue;
+      const name = "export-style-" + rules.length;
+      // Outrank the built-in element and attribute selectors, as inline styles did.
+      rules.push("." + name + "." + name + "{" + style + "}");
+      for (const node of nodes) {
+        node.classList.add(name);
+        node.removeAttribute("style");
+      }
+    }
+    return rules;
+  }
+
+  function limitConcurrency(limit) {
+    let active = 0;
+    const queue = [];
+    let next = 0;
+    return run => new Promise((resolve, reject) => {
+      const start = () => {
+        active++;
+        Promise.resolve().then(run).then(resolve, reject).finally(() => {
+          active--;
+          if (next < queue.length) queue[next++]();
+          if (next === queue.length) {
+            queue.length = 0;
+            next = 0;
+          }
+        });
+      };
+      if (active < limit) start();
+      else queue.push(start);
+    });
+  }
+
   function bumpStats(stats, field) {
     for (let current = stats; current; current = current.parent) current[field]++;
   }
@@ -63,15 +137,25 @@
   }
 
   function snapshotImage(image) {
-    const width = image.naturalWidth;
-    const height = image.naturalHeight;
-    if (!width || !height) return null;
+    const { naturalWidth, naturalHeight } = image;
+    if (!naturalWidth || !naturalHeight) return null;
     try {
       const canvas = document.createElement("canvas");
-      canvas.width = width;
-      canvas.height = height;
-      canvas.getContext("2d").drawImage(image, 0, 0);
+      // Preserve the original fetch. Limit only the pixel backup of oversized rendered images.
+      const scale = Math.min(1, Math.sqrt(4000000 / (naturalWidth * naturalHeight)));
+      canvas.width = Math.max(1, Math.floor(naturalWidth * scale));
+      canvas.height = Math.max(1, Math.floor(naturalHeight * scale));
+      canvas.getContext("2d").drawImage(image, 0, 0, canvas.width, canvas.height);
       return canvas;
+    } catch {
+      return null;
+    }
+  }
+
+  async function canvasData(canvas) {
+    try {
+      const blob = await new Promise(resolve => canvas.toBlob(resolve, "image/png"));
+      return blob ? await blobData(blob) : null;
     } catch {
       return null;
     }
@@ -80,10 +164,7 @@
   async function encodeImage(canvas) {
     if (!canvas) return null;
     try {
-      const blob = await new Promise(resolve => canvas.toBlob(resolve, "image/png"));
-      return blob ? await blobData(blob) : null;
-    } catch {
-      return null;
+      return await canvasData(canvas);
     } finally {
       canvas.width = 0;
     }
@@ -188,6 +269,8 @@
   function readNode(source, pending, imageCache, stats, slotOwner, fixedHeader = false, tableBodyStats = null) {
     if (source.nodeType === Node.TEXT_NODE) return document.createTextNode(source.data);
     if (!(source instanceof Element) || source.matches(ignored)) return null;
+    const rowCopy = imageCache.rows.get(source);
+    if (rowCopy && !fixedHeader) return rowCopy.cloneNode(true);
     const computed = getComputedStyle(source);
     if (!fixedHeader && (computed.display === "none" || computed.visibility === "hidden" ||
         computed.opacity === "0")) return null;
@@ -239,20 +322,20 @@
     const embed = (url, image, apply) => {
       if (!url) { bumpStats(stats, "missingImages"); return; }
       if (raster.test(url)) { apply(url); bumpStats(stats, "images"); return; }
-      let entry = imageCache.get(url);
+      let entry = imageCache.entries.get(url);
       if (!entry) {
         entry = { snapshot: null, settled: false };
-        entry.data = getImage(url).then(async result => {
+        entry.data = imageCache.fetch(() => getImage(url)).then(async result => {
           entry.settled = true;
           const snapshot = entry.snapshot;
           entry.snapshot = null;
           if (result && snapshot) snapshot.width = 0;
           // Prefer the original bytes and encode the saved pixels only for the fallback.
           const embedded = result || await encodeImage(snapshot);
-          if (!embedded) imageCache.delete(url);
+          if (!embedded) imageCache.entries.delete(url);
           return embedded;
         });
-        imageCache.set(url, entry);
+        imageCache.entries.set(url, entry);
       }
       // Keep the rendered pixels before the editor can recycle the source.
       if (image && !entry.settled && !entry.snapshot) entry.snapshot = snapshotImage(image);
@@ -265,10 +348,16 @@
     if (tag === "img") {
       embed(source.currentSrc || source.src, source, data => { target.src = data; });
     } else if (tag === "canvas") {
-      let data;
-      try { data = source.toDataURL("image/png"); } catch { /* Canvas is unreadable. */ }
-      if (data && raster.test(data)) { target.src = data; bumpStats(stats, "images"); }
-      else bumpStats(stats, "missingImages");
+      // toBlob captures the current pixels before the source canvas is recycled.
+      let encoded = imageCache.canvases.get(source);
+      if (!encoded) {
+        encoded = canvasData(source);
+        imageCache.canvases.set(source, encoded);
+      }
+      pending.push(encoded.then(data => {
+        if (data) { target.src = data; bumpStats(stats, "images"); }
+        else bumpStats(stats, "missingImages");
+      }));
     } else {
       const background = computed.backgroundImage.match(/^url\(["']?(.*?)["']?\)$/);
       if (background) {
@@ -322,6 +411,7 @@
   }
 
   async function capture(progress = () => {}, workbookOverride) {
+    const started = performance.now();
     const root = document.querySelector(".docx-page-block .page-block-children");
     const scroller = root?.closest(".bear-web-x-container");
     const heading = document.querySelector(".docx-page-block h1.page-block-content");
@@ -333,8 +423,12 @@
     const originalTop = scroller.scrollTop;
     const openBoard = openBoardInDocument(root, scroller);
     let restoreBoard = false;
+    let scanFinished;
+    let retriesFinished;
     const blocks = new Map();
-    const images = new Map();
+    const images = {
+      entries: new Map(), fetch: limitConcurrency(6), rows: new WeakMap(), canvases: new WeakMap()
+    };
     const imageTasks = [];
     const front = {};
     const frontStats = { images: 0, missingImages: 0 };
@@ -402,7 +496,7 @@
         await waitForVisible();
         const pausesBeforeScroll = pauses;
         scroller.scrollTo({ top: position, behavior: "instant" });
-        await nextRender();
+        await waitForScrollRender(root);
         if (!document.hidden && pausesBeforeScroll === pauses) return;
       } while (true);
     }
@@ -449,7 +543,7 @@
         await nextRender();
         if (!preview.isConnected || document.querySelector(boardViewerSelector)) return;
         const sharper = boardImage(preview, item);
-        if (sharper) {
+        if (sharper && await sharper.ready) {
           sharper.image.setAttribute("data-export-block", key);
           item.copy = sharper.image;
         }
@@ -472,10 +566,10 @@
     function readTableRows(block, viewport) {
       for (const table of block.querySelectorAll("table.table")) {
         const id = table.closest(".docx-table-block")?.dataset.blockId;
-        if (!id || !table.getBoundingClientRect().height) continue;
+        const { top: tableTop, height } = table.getBoundingClientRect();
+        if (!id || !height) continue;
         if (!tableRowsById.has(id)) tableRowsById.set(id, new Map());
         const known = tableRowsById.get(id);
-        const tableTop = table.getBoundingClientRect().top;
         for (const body of table.tBodies) {
           for (const row of body.rows) {
             const keys = [...row.cells].map(cell => cell.dataset.blockId).filter(Boolean);
@@ -486,14 +580,23 @@
             const value = row.innerText.trim().length;
             if ((known.get(key)?.value ?? -1) >= value) continue;
             const stats = { images: 0, missingImages: 0 };
+            const before = imageTasks.length;
             const copy = readNode(row, imageTasks, images, stats);
-            if (copy) known.set(key, { offset: bounds.top - tableTop, value, copy, stats });
+            if (!copy) continue;
+            known.set(key, { offset: bounds.top - tableTop, value, copy, stats });
+            if (before === imageTasks.length && !stats.images && !stats.missingImages &&
+                !row.querySelector(".render-unit-wrapper, table")) {
+              images.rows.set(row, copy);
+            }
           }
         }
       }
     }
 
     function readWindow(top, retryKeys, mountedBlocks) {
+      // Reuse captures only while this window's DOM and pixels are current.
+      images.rows = new WeakMap();
+      images.canvases = new WeakMap();
       const bottom = top + scroller.clientHeight;
       const viewport = scroller.getBoundingClientRect();
       const scrollerTop = viewport.top;
@@ -527,8 +630,13 @@
           if (!sheet.table) {
             const stats = { images: 0, missingImages: 0 };
             const table = structuredSheet(block, imageTasks, images, stats);
-            if (table) Object.assign(sheet, { table, stats });
-            else sheet.frame = captureSheet(block, viewport, sheet.frame);
+            if (table) {
+              if (sheet.frame) sheet.frame.canvas.width = 0;
+              delete sheet.frame;
+              Object.assign(sheet, { table, stats });
+            } else {
+              sheet.frame = captureSheet(block, viewport, sheet.frame);
+            }
           }
           sheets.set(key, sheet);
           blocks.set(key, { y, tableRows: 0, stats: { images: 0, missingImages: 0 } });
@@ -573,7 +681,7 @@
           if (board) {
             copy = board.image;
             boardBounds = board.bounds;
-            stats.images++;
+            tasks.push(board.ready.then(ready => bumpStats(stats, ready ? "images" : "missingImages")));
           }
         } else {
           copy = readNode(block, tasks, images, stats, block, false, tableBodyStats);
@@ -663,6 +771,11 @@
             coveredEnd = Math.max(coveredEnd, bottom);
           }
           readWindow(top, null, pass === 0 && !firstPassChanged ? mountedBlocks : null);
+          // Let a batch finish before collecting more fallback canvases from later windows.
+          if (imageTasks.length >= 32) {
+            await Promise.all(imageTasks);
+            imageTasks.length = 0;
+          }
           const ratio = Math.min(1, bottom / extent);
           progress(Math.min(98, Math.round(25 * (pass + (reverse ? 1 - ratio : ratio)))));
           if (reverse && top < 3) break;
@@ -702,6 +815,7 @@
         }
         lastSignature = signature;
       }
+      scanFinished = performance.now();
       await Promise.all(imageTasks);
       imageTasks.length = 0;
       // Measure the retry budget in visible time, with the clock paused while the tab is hidden.
@@ -738,10 +852,15 @@
           }
           await waitForVisible();
           readWindow(scroller.scrollTop, keys);
+          if (imageTasks.length >= 32) {
+            await Promise.all(imageTasks);
+            imageTasks.length = 0;
+          }
         }
         await Promise.all(imageTasks);
         imageTasks.length = 0;
       }
+      retriesFinished = performance.now();
       // Redraw whiteboards after the scroll passes so those passes use the original layout.
       const boardDeadline = activeNow() + 30000;
       for (const [key, item] of blocks) {
@@ -765,6 +884,7 @@
       }
     }
 
+    const assemblyStarted = performance.now();
     const rank = new Map();
     for (let node = orderHead, index = 0; node; node = node.next, index++) {
       rank.set(node.key, index);
@@ -802,16 +922,24 @@
         }
       } else {
         const { painted, complete } = coverage;
+        let image;
         if (painted) {
-          item.copy.append(sheetImage(sheet.frame));
+          try { image = await sheetImage(sheet.frame); } catch { /* Report an incomplete sheet. */ }
+        }
+        if (image) {
+          item.copy.append(image);
           item.stats.images++;
           imageSheets++;
         }
-        if (!complete) missingSheets++;
+        if (!complete || !image) missingSheets++;
         const note = document.createElement("p");
-        note.textContent = complete ? "此电子表格以静态图片保存。" :
+        note.textContent = complete && image ? "此电子表格以静态图片保存。" :
           "此电子表格未能确认完整采集，请对照在线原文。";
         item.copy.append(note);
+      }
+      if (sheet.frame) {
+        sheet.frame.canvas.width = 0;
+        delete sheet.frame;
       }
     }
     for (const item of ordered) {
@@ -856,8 +984,9 @@
     if (missingSheets) diagnostics.push(missingSheets + " 张电子表格未确认完整");
     if (missingImages) diagnostics.push(missingImages + " 张图片未内嵌");
     const incomplete = diagnostics.length > 0;
-    const body = ordered.map(item => item.copy.outerHTML).join("\n");
-    const html = '<!doctype html>\n<html lang="zh-CN"><head><meta charset="utf-8">' +
+    const tables = ordered.reduce((count, item) => count + item.copy.querySelectorAll("table").length, 0);
+    const rules = compactStyles(ordered, front);
+    const head = '<!doctype html>\n<html lang="zh-CN"><head><meta charset="utf-8">' +
       '<meta name="viewport" content="width=device-width,initial-scale=1">' +
       '<meta name="generator" content="Feishu HTML Exporter ' + version + '">' +
       '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; ' +
@@ -868,21 +997,40 @@
       'section{overflow-x:auto}img{max-width:100%}h1{font-size:32px;line-height:1.3;margin:0 0 24px}' +
       '[data-export-sheet-table]{border-collapse:collapse;table-layout:fixed;max-width:100%;margin:12px 0}' +
       '[data-export-sheet-table] td,[data-export-sheet-table] th{border:1px solid #9ca3af;padding:5px 8px;white-space:pre-wrap;text-align:center;vertical-align:middle}' +
-      '[data-export-sheet-table] th{background:#f0f1f2;font-weight:600}' +
-      '</style></head><body>' + (front.cover?.getAttribute("src") ? front.cover.outerHTML : "") +
+      '[data-export-sheet-table] th{background:#f0f1f2;font-weight:600}';
+    const bodyStart = '</style></head><body>' + (front.cover?.getAttribute("src") ? front.cover.outerHTML : "") +
       '<main>' + (front.heading?.textContent.trim() ? front.heading.outerHTML :
         '<h1>' + escape(title) + '</h1>') +
       (incomplete ? '<p role="alert">这份导出未能确认完整。已读取 ' + ordered.length + ' 个区块。' +
-        escape(diagnostics.join("，")) + '。</p>' : '') + '<section>' +
-      body + '</section></main></body></html>';
+        escape(diagnostics.join("，")) + '。</p>' : '') + '<section>';
+    images.entries.clear();
+    nested.clear();
+    tableRowsById.clear();
+    const parts = [head];
+    for (const rule of rules) parts.push(rule);
+    parts.push(bodyStart);
+    for (const [index, item] of ordered.entries()) {
+      if (index) parts.push("\n");
+      parts.push(new Blob([item.copy.outerHTML]));
+      item.copy = null;
+    }
+    parts.push('</section></main></body></html>');
 
+    const blob = new Blob(parts, { type: "text/html;charset=utf-8" });
     return {
-      html, title, blocks: ordered.length, incomplete, missingSheets, structuredSheets, imageSheets,
+      blob,
+      timings: {
+        scanMs: scanFinished - started,
+        imageWaitAndRetryMs: retriesFinished - scanFinished,
+        whiteboardAndRestoreMs: assemblyStarted - retriesFinished,
+        assemblyMs: performance.now() - assemblyStarted
+      },
+      title, blocks: ordered.length, incomplete, missingSheets, structuredSheets, imageSheets,
       missingHeadings, missingTables, pauses,
       missingBlocks,
       images: ordered.reduce((count, item) => count + item.stats.images, frontStats.images),
       missingImages,
-      tables: ordered.reduce((count, item) => count + item.copy.querySelectorAll("table").length, 0)
+      tables
     };
   }
 
@@ -901,7 +1049,7 @@
         status.textContent = percent === null ? "已暂停，请回到当前飞书标签页继续导出" :
           "正在读取正文… " + percent + "%";
       }, workbookOverride);
-      const url = URL.createObjectURL(new Blob([result.html], { type: "text/html;charset=utf-8" }));
+      const url = URL.createObjectURL(result.blob);
       const link = document.createElement("a");
       link.href = url;
       link.download = downloadFilename(result.title, result.incomplete);

@@ -3,10 +3,10 @@ const sheets = document.querySelector("#sheet");
 const status = document.querySelector("#status");
 const submit = document.querySelector("#submit");
 const target = new URLSearchParams(location.search);
-let workbook;
+let workbookData;
 
 file.addEventListener("change", async () => {
-  workbook = null;
+  workbookData = null;
   sheets.replaceChildren();
   sheets.disabled = submit.disabled = true;
   status.textContent = "";
@@ -19,11 +19,12 @@ file.addEventListener("change", async () => {
     status.textContent = "正在读取工作簿…";
     const data = await input.arrayBuffer();
     if (file.files[0] !== input) return;
-    workbook = XLSX.read(data, { type: "array", cellStyles: true, sheetStubs: true, cellHTML: false });
+    const workbook = XLSX.read(data, { type: "array", bookSheets: true });
     for (const [index, name] of workbook.SheetNames.entries()) {
       sheets.add(new Option(name, String(index)));
     }
     if (!sheets.length) throw new Error("工作簿没有可选的工作表");
+    workbookData = data;
     sheets.disabled = submit.disabled = false;
     status.textContent = "";
   } catch (error) {
@@ -33,12 +34,15 @@ file.addEventListener("change", async () => {
 
 document.querySelector("#form").addEventListener("submit", async event => {
   event.preventDefault();
-  if (!workbook) return;
+  if (!workbookData || submit.disabled) return;
   submit.disabled = true;
   try {
     const tabId = Number(target.get("tab"));
     const source = target.get("source");
     if (!Number.isInteger(tabId) || tabId < 1 || !source) throw new Error("找不到原飞书标签页");
+    const workbook = XLSX.read(workbookData, {
+      type: "array", sheets: [Number(sheets.value)], cellStyles: true, cellHTML: false
+    });
     const sheet = workbook.Sheets[workbook.SheetNames[Number(sheets.value)]];
     const model = feishuSheetTable.fromWorksheet(sheet, XLSX.utils, document.querySelector("#headers").checked);
     status.textContent = "正在开始导出…";

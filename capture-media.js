@@ -25,6 +25,18 @@
     return right < left ? null : { left, top, width: right - left + 1, height: bottom - top + 1 };
   }
 
+  function pngData(canvas) {
+    return new Promise((resolve, reject) => {
+      canvas.toBlob(blob => {
+        if (!blob) { resolve(null); return; }
+        const reader = new FileReader();
+        reader.onload = () => resolve(reader.result);
+        reader.onerror = () => reject(reader.error);
+        reader.readAsDataURL(blob);
+      }, "image/png");
+    });
+  }
+
   function boardImage(block, preview) {
     const layers = [...block.querySelectorAll(boardCanvasSelector)].filter(canvas => {
       const box = canvas.getBoundingClientRect();
@@ -48,7 +60,9 @@
           bounds.width * scaleX, bounds.height * scaleY);
       }
       const pixels = context.getImageData(0, 0, canvas.width, canvas.height).data;
-      if (!pixels.some((value, index) => index % 4 === 3 && value > 0)) return null;
+      let alpha = 3;
+      while (alpha < pixels.length && !pixels[alpha]) alpha += 4;
+      if (alpha >= pixels.length) return null;
       const bounds = boardDrawingBounds(pixels, canvas.width, canvas.height);
       if (preview) {
         // A complete redraw should grow on both axes, preserve the drawing's proportions, and leave a margin.
@@ -69,11 +83,15 @@
           0, 0, output.width, output.height);
       }
       const image = document.createElement("img");
-      image.src = output.toDataURL("image/png");
+      const ready = pngData(output).then(data => {
+        if (!data) return false;
+        image.src = data;
+        return true;
+      }, () => false);
       image.alt = "飞书画板";
       image.style.cssText = "display:block;max-width:100%;height:auto";
       image.style.width = preview ? preview.copy.style.width : rect.width + "px";
-      return { image, bounds };
+      return { image, bounds, ready };
     } catch {
       return null;
     } finally {
@@ -141,7 +159,9 @@
         }
       }
       const pixels = new Uint32Array(context.getImageData(0, 0, width, tile.height).data.buffer);
-      if (!pixels.some(pixel => pixel !== pixels[0])) return previous;
+      let index = 1;
+      while (index < pixels.length && pixels[index] === pixels[0]) index++;
+      if (index === pixels.length) return previous;
       const coverage = new Uint8Array(tile.height);
       // A transparent canvas, spinner, or empty backing layer is not sheet data.
       for (let row = 0; row < tile.height; row++) {
@@ -195,9 +215,11 @@
     return { painted: true, complete };
   }
 
-  function sheetImage(sheet) {
+  async function sheetImage(sheet) {
+    const data = await pngData(sheet.canvas);
+    if (!data) return null;
     const image = document.createElement("img");
-    image.src = sheet.canvas.toDataURL("image/png");
+    image.src = data;
     image.alt = "飞书电子表格";
     image.style.cssText = "display:block;max-width:100%;height:auto";
     return image;
