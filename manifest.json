@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "飞书文档 HTML 导出",
-  "version": "0.1.15",
+  "version": "0.1.16",
   "description": "将当前飞书文档导出为保留颜色、表格和图片的单文件 HTML。",
   "permissions": ["activeTab", "scripting", "contextMenus"],
   "background": { "service_worker": "background.js" },
