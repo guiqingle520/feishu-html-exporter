@@ -64,7 +64,77 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
   }
 });
 
+function readBitablePaint(key, start) {
+  // Run in the page world so the editor's Canvas calls are visible.
+  const slot = Symbol.for("feishuHtmlExporter.bitablePaint");
+  if (!start) return globalThis[slot]?.stop() ?? [];
+  globalThis[slot]?.stop();
+  const selector = '.docx-base_refer-block[data-block-id="' + CSS.escape(key) + '"]';
+  const prototype = CanvasRenderingContext2D.prototype;
+  const original = prototype.fillText;
+  const paints = new Map();
+  const replacement = function (text, x, y) {
+    if (typeof text === "string" && this.canvas.clientWidth && this.canvas.closest(selector)) {
+      let entries = paints.get(this.canvas);
+      if (!entries) paints.set(this.canvas, entries = new Map());
+      if (entries.size < 6000 && text.length <= 4000) {
+        const matrix = this.getTransform();
+        const px = Math.round(matrix.a * x + matrix.c * y + matrix.e);
+        const py = Math.round(matrix.b * x + matrix.d * y + matrix.f);
+        const originY = Math.round(matrix.f);
+        entries.set(px + ":" + py, { text, x: px, y: py, originX: Math.round(matrix.e), originY });
+      }
+    }
+    return Reflect.apply(original, this, arguments);
+  };
+  function stop() {
+    clearTimeout(timeout);
+    if (prototype.fillText === replacement) prototype.fillText = original;
+    delete globalThis[slot];
+    const canvases = [...paints].filter(([canvas]) => canvas.isConnected);
+    canvases.sort((a, b) => b[1].size - a[1].size);
+    return [...(canvases[0]?.[1].values() ?? [])];
+  }
+  const timeout = setTimeout(stop, 6500);
+  globalThis[slot] = { stop };
+  prototype.fillText = replacement;
+  return true;
+}
+
+async function captureExportViewport(sender) {
+  const { id, windowId } = sender.tab;
+  const isCurrent = async () => {
+    const tab = await chrome.tabs.get(id);
+    return tab.active && tab.windowId === windowId && tab.url === sender.url;
+  };
+  let switched = false;
+  const activated = event => { if (event.windowId === windowId) switched = true; };
+  chrome.tabs.onActivated.addListener(activated);
+  try {
+    if (!await isCurrent() || switched) return null;
+    const image = await chrome.tabs.captureVisibleTab(windowId, { format: "png" });
+    return await isCurrent() && !switched ? image : null;
+  } finally {
+    chrome.tabs.onActivated.removeListener(activated);
+  }
+}
+
 chrome.runtime.onMessage.addListener((request, sender, respond) => {
+  if (sender.id === chrome.runtime.id && sender.tab && sender.frameId === 0 && sender.documentId &&
+      ["export-capture-viewport", "export-bitable-paint"].includes(request?.type)) {
+    const capture = async () => {
+      requireDocument({ id: sender.tab.id, url: sender.url });
+      if (request.type === "export-capture-viewport") return captureExportViewport(sender);
+      if (typeof request.key !== "string" || request.key.length > 160) return null;
+      const [result] = await chrome.scripting.executeScript({
+        target: { tabId: sender.tab.id, documentIds: [sender.documentId] },
+        world: "MAIN", func: readBitablePaint, args: [request.key, request.start === true]
+      });
+      return result?.result;
+    };
+    capture().then(result => respond({ result }), () => respond({ result: null }));
+    return true;
+  }
   if (sender.id !== chrome.runtime.id || !sender.url?.startsWith(chrome.runtime.getURL("import.html?")) ||
       request?.type !== "export-with-workbook") return;
   const run = async () => {

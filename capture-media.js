@@ -254,6 +254,75 @@
     return image;
   }
 
+  function renderedBitable(paints) {
+    if (!paints?.length) return null;
+    const footer = paints.find(({ text }) => /^\d+\s*条记录$/.test(text.trim()));
+    if (!footer) return null;
+    const expected = Number.parseInt(footer.text, 10);
+    const headerY = Math.min(...paints.map(paint => paint.originY));
+    const headers = paints.filter(paint => paint.originY === headerY && paint.text.trim())
+      .sort((a, b) => a.x - b.x);
+    if (!expected || expected > 500 || !headers.length || headers.length > 64) return null;
+
+    const firstColumn = headers[0].x;
+    const body = paints.filter(paint => paint.originY > headerY + 4 && paint.originY < footer.originY);
+    const rowNumbers = body.filter(({ x, text }) =>
+      x < firstColumn * 0.55 && /^\d+$/.test(text.trim())).sort((a, b) => a.originY - b.originY);
+    if (rowNumbers.length !== expected || rowNumbers.some((paint, index) => Number(paint.text) !== index + 1)) {
+      return null;
+    }
+    const cells = rowNumbers.map(() => headers.map(() => []));
+    const closest = (items, value, field) => items.reduce((winner, item, index) =>
+      Math.abs(item[field] - value) < Math.abs(items[winner][field] - value) ? index : winner, 0);
+    for (const paint of body) {
+      if (paint.x < firstColumn * 0.55) continue;
+      const row = closest(rowNumbers, paint.originY, "originY");
+      const column = closest(headers, paint.originX, "x");
+      cells[row][column].push(paint);
+    }
+    const columns = headers.length;
+    const values = headers.map(({ text }, index) => [index, text]);
+    for (const [row, entries] of cells.entries()) {
+      for (const [column, cell] of entries.entries()) {
+        const lines = new Map();
+        for (const { text, x, y } of cell.sort((a, b) => a.y - b.y || a.x - b.x)) {
+          lines.set(y, (lines.get(y) || "") + text);
+        }
+        values.push([(row + 1) * columns + column, [...lines.values()].join("\n")]);
+      }
+    }
+    return { rows: expected + 1, columns, values, merges: [], firstRowHeader: true };
+  }
+
+  async function cropExportViewport(data, rect, viewWidth, viewHeight) {
+    if (!data?.startsWith("data:image/png;")) return null;
+    const source = new Image();
+    source.src = data;
+    await source.decode();
+    const xScale = source.naturalWidth / viewWidth;
+    const yScale = source.naturalHeight / viewHeight;
+    const left = Math.round(rect.left * xScale);
+    const top = Math.round(rect.top * yScale);
+    const width = Math.round(rect.right * xScale) - left;
+    const height = Math.round(rect.bottom * yScale) - top;
+    if (left < 0 || top < 0 || left + width > source.naturalWidth || top + height > source.naturalHeight ||
+        width < 1 || height < 1 || width * height > 24000000) return null;
+    const canvas = Object.assign(document.createElement("canvas"), { width, height });
+    try {
+      canvas.getContext("2d").drawImage(source, left, top, width, height, 0, 0, width, height);
+      const png = await pngData(canvas);
+      if (!png) return null;
+      const image = document.createElement("img");
+      image.src = png;
+      image.alt = "飞书嵌入组件截图";
+      image.style.cssText = "display:block;max-width:100%;height:auto";
+      image.style.width = rect.width + "px";
+      return image;
+    } finally {
+      canvas.width = 0;
+    }
+  }
+
   globalThis.feishuCaptureMedia = {
     boardPreviewSelector,
     boardCanvasSelector,
@@ -264,6 +333,8 @@
     captureSheet,
     sheetCoverage,
     composeSheet,
-    sheetImage
+    sheetImage,
+    renderedBitable,
+    cropExportViewport
   };
 })();

@@ -44,7 +44,9 @@
     captureSheet,
     sheetCoverage,
     composeSheet,
-    sheetImage
+    sheetImage,
+    renderedBitable,
+    cropExportViewport
   } = globalThis.feishuCaptureMedia;
   const nextRender = () => new Promise(resolve => setTimeout(resolve, 240));
   const escape = value => String(value).replace(/[&<>"']/g, c =>
@@ -513,6 +515,7 @@
     const pendingBlocks = new Set();
     const loadedBlocks = new Set();
     const whiteboards = new Set();
+    const offlineEmbeds = new Map();
     const nested = new Map();
     const sheets = new Map();
     const tableRowsById = new Map();
@@ -586,6 +589,85 @@
         await nextRender();
       }
       return null;
+    }
+
+    async function exportMessage(request) {
+      try {
+        return (await globalThis.chrome.runtime.sendMessage(request))?.result;
+      } catch {
+        return null;
+      }
+    }
+
+    async function captureBitable(key, y) {
+      const height = scroller.clientHeight;
+      const position = y - height / 3;
+      // Remount the Bitable view so already-drawn text is painted again.
+      const distance = Math.max(height * 4, 3500);
+      const away = position >= distance ? position - distance : position + distance;
+      await scrollAndRender(away);
+      const message = { type: "export-bitable-paint", key };
+      if (!await exportMessage({ ...message, start: true })) return null;
+      let paints;
+      try {
+        await scrollAndRender(position);
+        for (let attempt = 0; attempt < 5; attempt++) await nextRender();
+      } finally {
+        paints = await exportMessage(message);
+      }
+      const model = renderedBitable(paints);
+      if (!model) return null;
+      const table = globalThis.feishuSheetTable.toTable(model);
+      table.setAttribute("data-export-bitable", "");
+      const caption = table.createCaption();
+      caption.textContent = "多维表格 · 当前视图的可见文字";
+      return table;
+    }
+
+    function componentBounds(block) {
+      const frames = [...block.querySelectorAll(".docx-isv-block iframe[src]")];
+      const boxes = frames.map(frame => frame.getBoundingClientRect());
+      if (!boxes.length || boxes.some(box => box.width < 1 || box.height < 1)) return null;
+      const left = Math.min(...boxes.map(box => box.left));
+      const top = Math.min(...boxes.map(box => box.top));
+      const right = Math.max(...boxes.map(box => box.right));
+      const bottom = Math.max(...boxes.map(box => box.bottom));
+      const viewport = scroller.getBoundingClientRect();
+      const { innerWidth, innerHeight } = window;
+      if (left < Math.max(0, viewport.left) || top < Math.max(0, viewport.top) ||
+          right > Math.min(innerWidth, viewport.right) || bottom > Math.min(innerHeight, viewport.bottom)) return null;
+      if (boxes.some(box => !block.contains(document.elementFromPoint(
+        box.left + box.width / 2, box.top + box.height / 2)))) return null;
+      return { left, top, right, bottom, width: right - left, innerWidth, innerHeight };
+    }
+
+    async function captureReview(key, y) {
+      await scrollAndRender(y - scroller.clientHeight / 3);
+      const findBounds = () => {
+        const block = liveBlock(key);
+        return block && componentBounds(block);
+      };
+      if (!await waitForBoard(findBounds)) return null;
+      await nextRender();
+      await nextRender();
+      const before = findBounds();
+      if (!before || document.hidden || window.visualViewport?.scale !== 1) return null;
+      const status = exportStatus;
+      const oldVisibility = status?.style.visibility;
+      let data;
+      try {
+        if (status) {
+          status.style.visibility = "hidden";
+          await nextRender();
+        }
+        data = await exportMessage({ type: "export-capture-viewport" });
+      } finally {
+        if (status) status.style.visibility = oldVisibility;
+      }
+      const after = findBounds();
+      if (!data || document.hidden || !after ||
+          Object.keys(before).some(name => Math.abs(before[name] - after[name]) > 1)) return null;
+      return cropExportViewport(data, before, before.innerWidth, before.innerHeight);
     }
 
     async function sharpenBoard(key, item) {
@@ -689,6 +771,13 @@
         if (y + rect.height < top - 250 || y > bottom + 250) continue;
         nearby.push(key);
         blockPositions.set(key, y);
+        if (block.matches(".docx-base_refer-block")) {
+          offlineEmbeds.set(key, "bitable");
+        } else if (block.matches(".docx-isv-block") || block.matches(".docx-grid-block") &&
+            block.querySelector(".docx-isv-block") &&
+            !block.querySelector("[data-block-type]:not([data-block-type='isv'], [data-block-type='grid_column'])")) {
+          offlineEmbeds.set(key, "component");
+        }
         const previewPending = Boolean(block.querySelector(".docx-block-loading-visible"));
         const imageNodes = [...block.querySelectorAll("img")];
         const imageBlock = block.dataset.blockType === "image";
@@ -971,6 +1060,26 @@
       for (const [key, item] of blocks) {
         if (activeNow() >= boardDeadline) break;
         if (item.boardBounds) await sharpenBoard(key, item);
+      }
+      if (globalThis.chrome?.runtime?.sendMessage) {
+        const embedDeadline = activeNow() + 20000;
+        for (const [key, kind] of offlineEmbeds) {
+          const item = blocks.get(key);
+          if (activeNow() >= embedDeadline) break;
+          if (!item?.copy || kind === "bitable" && !item.copy.hasAttribute("data-export-online-embed")) continue;
+          try {
+            const y = blockPositions.get(key);
+            const replacement = kind === "bitable" ? await captureBitable(key, y) : await captureReview(key, y);
+            if (!replacement) continue;
+            const wrapper = document.createElement("div");
+            wrapper.setAttribute("data-export-block", key);
+            wrapper.append(replacement);
+            item.copy = wrapper;
+            if (kind === "component") item.stats.images++;
+          } catch {
+            // The original link remains available if a snapshot cannot be captured.
+          }
+        }
       }
       await waitForVisible();
     } finally {
