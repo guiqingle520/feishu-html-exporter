@@ -1163,10 +1163,11 @@
     close.textContent = "关闭";
     close.hidden = true;
     close.style.marginTop = "8px";
-    close.addEventListener("click", () => {
+    function dismissStatus() {
       status.remove();
-      exportStatus = null;
-    });
+      if (exportStatus === status) exportStatus = null;
+    }
+    close.addEventListener("click", dismissStatus);
     status.append(message, memory, estimate, close);
     document.body.append(status);
     exportStatus = status;
@@ -1223,6 +1224,7 @@
       clearInterval(memoryTimer);
       updateMemory(true);
       close.hidden = false;
+      setTimeout(dismissStatus, 5000);
       busy = false;
     }
   }
