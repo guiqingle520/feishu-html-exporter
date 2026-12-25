@@ -72,7 +72,7 @@
         if (!bounds) return null;
         const widthGain = bounds.width / preview.boardBounds.width;
         const heightGain = bounds.height / preview.boardBounds.height;
-        if (widthGain < 1.25 || heightGain < 1.25 ||
+        if (widthGain < 1.1 || heightGain < 1.1 ||
             Math.abs(Math.log(widthGain / heightGain)) > 0.12 ||
             bounds.left < 3 || bounds.top < 3 || bounds.left + bounds.width > canvas.width - 3 ||
             bounds.top + bounds.height > canvas.height - 3) return null;
@@ -94,7 +94,9 @@
       image.alt = "飞书画板";
       image.style.cssText = "display:block;max-width:100%;height:auto";
       image.style.width = preview ? preview.copy.style.width : rect.width + "px";
-      return { image, bounds, ready };
+      const width = output.width;
+      const height = output.height;
+      return { image, bounds, ready, pixels: width * height, width, height };
     } catch {
       return null;
     } finally {
@@ -323,6 +325,25 @@
     }
   }
 
+  function upgradeCoverImageUrl(url) {
+    if (typeof url !== "string" || !url) return null;
+    let parsed;
+    try {
+      parsed = new URL(url);
+    } catch {
+      return null;
+    }
+    if (!/^https?:$/i.test(parsed.protocol)) return null;
+    const match = parsed.pathname.match(/^(.*\/(?:space\/)?api\/box\/stream\/download)\/v2\/cover\/([^/?#]+)\/?$/i);
+    if (!match) return null;
+    parsed.pathname = match[1] + "/preview/" + match[2] + "/";
+    for (const param of ["width", "height", "policy", "shape", "fallback_source"]) {
+      parsed.searchParams.delete(param);
+    }
+    parsed.searchParams.set("preview_type", "16");
+    return parsed.href !== url ? parsed.href : null;
+  }
+
   globalThis.feishuCaptureMedia = {
     boardPreviewSelector,
     boardCanvasSelector,
@@ -335,6 +356,7 @@
     composeSheet,
     sheetImage,
     renderedBitable,
-    cropExportViewport
+    cropExportViewport,
+    upgradeCoverImageUrl
   };
 })();

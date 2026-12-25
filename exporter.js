@@ -46,7 +46,8 @@
     composeSheet,
     sheetImage,
     renderedBitable,
-    cropExportViewport
+    cropExportViewport,
+    upgradeCoverImageUrl
   } = globalThis.feishuCaptureMedia;
   const nextRender = () => new Promise(resolve => setTimeout(resolve, 240));
   const escape = value => String(value).replace(/[&<>"']/g, c =>
@@ -179,12 +180,26 @@
     return raster.test(result) ? result : null;
   }
 
+  async function measureImageData(dataUrl) {
+    try {
+      const img = new Image();
+      img.src = dataUrl;
+      await img.decode();
+      return { width: img.naturalWidth, height: img.naturalHeight };
+    } catch {
+      return null;
+    }
+  }
+
   async function getImage(url) {
     if (/^(https?:|blob:)/i.test(url)) {
-      const modes = new URL(url).origin === location.origin ? ["include"] : ["omit", "include"];
+      const parsed = new URL(url);
+      const modes = parsed.origin === location.origin ? ["include"] :
+        /(^|\.)(feishu\.cn|larksuite\.com|larkoffice\.com)$/i.test(parsed.hostname) ? ["include", "omit"] :
+          ["omit", "include"];
       for (const credentials of modes) {
         try {
-          const result = await embeddedResponse(await fetch(url, { credentials, signal: AbortSignal.timeout(4500) }));
+          const result = await embeddedResponse(await fetch(url, { credentials, signal: AbortSignal.timeout(8000) }));
           if (result) return result;
         } catch {
           // Try the next credential mode or the already rendered canvas fallback.
@@ -192,6 +207,93 @@
       }
     }
     return null;
+  }
+
+  function trustedOriginalImageUrl(url) {
+    try {
+      const parsed = new URL(url);
+      if (parsed.protocol === "blob:" && parsed.origin === location.origin) return parsed.href;
+      if (parsed.protocol === "https:" && !parsed.username && !parsed.password && !parsed.port &&
+          /(^|\.)(feishu\.cn|larksuite\.com|larkoffice\.com)$/i.test(parsed.hostname)) {
+        return parsed.href;
+      }
+    } catch {
+      // An invalid original URL falls back to the displayed source.
+    }
+    return null;
+  }
+
+  async function fetchOriginalImage(url) {
+    try {
+      const data = await embeddedResponse(await fetch(url, {
+        credentials: "same-origin", redirect: "error", signal: AbortSignal.timeout(8000)
+      }));
+      const dimensions = data && await measureImageData(data);
+      return dimensions?.width && dimensions?.height ? { data, ...dimensions } : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function resolvePreferredImageUrl(source, inlineUrl, originalSources) {
+    const block = source.closest(".docx-image-block[data-block-id]");
+    if (block) {
+      const info = originalSources?.get(block.dataset.blockId);
+      if (info?.full) return null;
+      if (info?.url && info.url !== inlineUrl &&
+          (!info.width || !info.height || info.width > source.naturalWidth || info.height > source.naturalHeight)) {
+        const original = trustedOriginalImageUrl(info.url);
+        if (original) return trustedOriginalImageUrl(upgradeCoverImageUrl(original) || original);
+      }
+    }
+    return trustedOriginalImageUrl(upgradeCoverImageUrl(inlineUrl));
+  }
+
+  function enableImageZoom(ordered) {
+    const zoomableAlts = new Set(["飞书文档 - 图片", "飞书画板", "飞书电子表格", "飞书嵌入组件截图"]);
+    let count = 0;
+    for (const item of ordered) {
+      const root = item.copy;
+      if (!root) continue;
+      const candidates = [...(root.matches("img") ? [root] : []), ...root.querySelectorAll("img")];
+      for (const img of candidates) {
+        if (!zoomableAlts.has(img.getAttribute("alt")) || img.closest("a") ||
+            !img.getAttribute("src")?.startsWith("data:image/")) continue;
+        const id = "export-zoom-" + (++count);
+        const wrap = document.createElement("span");
+        wrap.className = "export-zoom-wrap";
+        const toggle = document.createElement("input");
+        toggle.type = "checkbox";
+        toggle.id = id;
+        toggle.className = "export-zoom-toggle";
+        toggle.setAttribute("aria-label", "放大查看图片");
+        const stage = document.createElement("span");
+        stage.className = "export-zoom-stage";
+        const label = document.createElement("label");
+        label.htmlFor = id;
+        label.className = "export-zoom";
+        label.title = "点击放大或还原";
+        const close = document.createElement("label");
+        close.htmlFor = id;
+        close.className = "export-zoom-close";
+        close.setAttribute("aria-label", "关闭大图");
+        close.textContent = "✕";
+        stage.append(label, close);
+        wrap.append(toggle, stage);
+        if (img === root) {
+          const blockId = img.getAttribute("data-export-block");
+          if (blockId !== null) {
+            wrap.setAttribute("data-export-block", blockId);
+            img.removeAttribute("data-export-block");
+          }
+          label.append(img);
+          item.copy = wrap;
+        } else {
+          img.replaceWith(wrap);
+          label.append(img);
+        }
+      }
+    }
   }
 
   function imagePixels(nodes) {
@@ -374,17 +476,47 @@
       }
     }
 
-    const embed = (url, image, apply) => {
+    const embed = (url, image, apply, preferredUrl = null) => {
       if (!url) { bumpStats(stats, "missingImages"); return; }
-      if (raster.test(url)) { apply(url); bumpStats(stats, "images"); return; }
-      let entry = imageCache.entries.get(url);
+      if (!preferredUrl && raster.test(url)) { apply(url); bumpStats(stats, "images"); return; }
+      const baseWidth = image?.naturalWidth || 0;
+      const baseHeight = image?.naturalHeight || 0;
+      const cacheKey = preferredUrl ? JSON.stringify([url, preferredUrl, baseWidth, baseHeight]) : url;
+      let entry = imageCache.entries.get(cacheKey);
       if (!entry) {
         entry = { snapshot: null, settled: false };
         // Start reading a local Blob before a virtualized image block can revoke its URL.
         const local = url.startsWith("blob:") ? fetch(url).catch(() => null) : null;
+        let usedOriginal = false;
         const original = imageCache.fetch(async () => {
-          if (!local) return getImage(url);
-          try { return await embeddedResponse(await local); } catch { return null; }
+          if (preferredUrl) {
+            let candidate = imageCache.originals.get(preferredUrl);
+            if (!candidate) {
+              candidate = fetchOriginalImage(preferredUrl).then(result => {
+                if (!result) {
+                  imageCache.originals.delete(preferredUrl);
+                } else if (imageCache.memory) {
+                  imageCache.cachedBytes += result.data.length;
+                  imageCache.memory.add(result.data.length);
+                }
+                return result;
+              });
+              imageCache.originals.set(preferredUrl, candidate);
+            }
+            const upgraded = await candidate;
+            if (upgraded && upgraded.width >= baseWidth && upgraded.height >= baseHeight &&
+                (!baseWidth || !baseHeight ||
+                 Math.abs(Math.log((upgraded.width / baseWidth) / (upgraded.height / baseHeight))) <= 0.12)) {
+              local?.then(response => response?.body?.cancel?.()).catch(() => {});
+              usedOriginal = true;
+              return upgraded.data;
+            }
+          }
+          if (local) {
+            try { return await embeddedResponse(await local); } catch { return null; }
+          }
+          if (raster.test(url)) return url;
+          return getImage(url);
         });
         entry.data = original.then(async result => {
           entry.settled = true;
@@ -398,15 +530,15 @@
           } finally {
             imageCache.memory?.add(-(entry.snapshotBytes ?? 0));
           }
-          if (embedded && imageCache.memory) {
+          if (embedded && !usedOriginal && imageCache.memory) {
             // Cached raster data URLs are ASCII. Count one byte per character.
             imageCache.cachedBytes += embedded.length;
             imageCache.memory.add(embedded.length);
           }
-          if (!embedded) imageCache.entries.delete(url);
+          if (!embedded) imageCache.entries.delete(cacheKey);
           return embedded;
         });
-        imageCache.entries.set(url, entry);
+        imageCache.entries.set(cacheKey, entry);
       }
       // Keep the rendered pixels before the editor can recycle the source.
       if (image && !entry.settled && !entry.snapshot) {
@@ -423,7 +555,9 @@
     };
 
     if (tag === "img") {
-      embed(source.currentSrc || source.src, source, data => { target.src = data; });
+      const inlineUrl = source.currentSrc || source.src;
+      embed(inlineUrl, source, data => { target.src = data; },
+        resolvePreferredImageUrl(source, inlineUrl, imageCache.originalSources));
     } else if (tag === "canvas") {
       // toBlob captures the current pixels before the source canvas is recycled.
       let encoded = imageCache.canvases.get(source);
@@ -503,9 +637,11 @@
     let scanFinished;
     let retriesFinished;
     const blocks = new Map();
+    const originalImageSources = new Map();
     const images = {
-      entries: new Map(), fetch: limitConcurrency(6), rows: new WeakMap(),
-      rowFallbacks: new WeakMap(), canvases: new WeakMap(), memory, cachedBytes: 0
+      entries: new Map(), originals: new Map(), fetch: limitConcurrency(6), rows: new WeakMap(),
+      rowFallbacks: new WeakMap(), canvases: new WeakMap(), originalSources: originalImageSources,
+      memory, cachedBytes: 0
     };
     const imageTasks = [];
     const front = {};
@@ -599,6 +735,27 @@
       }
     }
 
+    async function collectOriginalImages() {
+      if (!globalThis.chrome?.runtime?.sendMessage) return;
+      const pending = new Set();
+      for (const block of root.querySelectorAll(".docx-image-block[data-block-id]")) {
+        const key = block.dataset.blockId;
+        if (!key || originalImageSources.has(key)) continue;
+        const loaded = [...block.querySelectorAll("img")]
+          .some(img => img.complete && img.naturalWidth > 0 && img.naturalHeight > 0);
+        if (loaded) pending.add(key);
+      }
+      if (!pending.size) return;
+      const keys = [...pending].slice(0, 128);
+      let timer;
+      const deadline = new Promise(resolve => { timer = setTimeout(resolve, 2000); });
+      const batch = await Promise.race([exportMessage({ type: "export-image-sources", keys }), deadline])
+        .finally(() => clearTimeout(timer));
+      for (const key of keys) {
+        originalImageSources.set(key, batch && Object.hasOwn(batch, key) ? batch[key] : null);
+      }
+    }
+
     async function captureBitable(key, y) {
       const height = scroller.clientHeight;
       const position = y - height / 3;
@@ -678,14 +835,31 @@
         return element?.querySelector(boardCanvasSelector) && element;
       });
       if (!preview || document.querySelector(boardViewerSelector)) return;
+      if (globalThis.chrome?.runtime?.sendMessage) {
+        const rendered = await exportMessage({ type: "export-whiteboard-image", key });
+        const widthGain = rendered?.contentWidth / item.boardBounds?.width;
+        const heightGain = rendered?.contentHeight / item.boardBounds?.height;
+        if (rendered?.data?.startsWith("data:image/png;") &&
+            widthGain >= 1.1 && heightGain >= 1.1 && Math.abs(Math.log(widthGain / heightGain)) <= 0.12) {
+          const image = document.createElement("img");
+          image.alt = "飞书画板";
+          image.src = rendered.data;
+          image.style.cssText = "display:block;max-width:100%;height:auto";
+          image.style.width = item.copy.style.width;
+          image.setAttribute("data-export-block", key);
+          item.copy = image;
+          return;
+        }
+      }
+      if (!item.boardBounds) return;
       const canvas = preview.querySelector(boardCanvasSelector);
       const width = canvas.width;
       const height = canvas.height;
       const layoutWidth = preview.clientWidth;
       const layoutHeight = preview.clientHeight;
       if (!width || !height || !layoutWidth || !layoutHeight) return;
-      const scale = Math.min(3, Math.sqrt(24000000 / (width * height)));
-      if (scale < 1.25) return;
+      const scale = Math.min(6, 10000 / Math.max(width, height), Math.sqrt(24000000 / (width * height)));
+      if (scale < 1.1) return;
       const style = preview.getAttribute("style");
       try {
         // A larger layout box triggers a native redraw. The inverse transform preserves the visible size.
@@ -695,7 +869,7 @@
         preview.style.setProperty("transform", "scale(" + 1 / scale + ")", "important");
         const redrawn = await waitForBoard(() => {
           const layer = preview.querySelector(boardCanvasSelector);
-          return layer && layer.width >= width * 1.25 && layer.height >= height * 1.25;
+          return layer && layer.width >= width * 1.1 && layer.height >= height * 1.1;
         });
         if (!redrawn) return;
         // The backing canvas can resize before the new drawing has been painted.
@@ -848,12 +1022,14 @@
         const tasks = [];
         let copy;
         let boardBounds;
+        let boardPixels;
         if (block.matches(".docx-whiteboard-block")) {
           whiteboards.add(key);
           const board = readyBoards?.get(key) || boardImage(block);
           if (board) {
             copy = board.image;
             boardBounds = board.bounds;
+            boardPixels = board.pixels;
             tasks.push(board.ready.then(ready => bumpStats(stats, ready ? "images" : "missingImages")));
           }
         } else {
@@ -866,7 +1042,7 @@
           wrapper.replaceChildren();
         }
         copy.setAttribute("data-export-block", key);
-        const candidate = { copy, y, score, stats, tableRows, loaded, boardBounds, pixels, upscaled };
+        const candidate = { copy, y, score, stats, tableRows, loaded, boardBounds, boardPixels, pixels, upscaled };
         if (retry || sharper) {
           imageTasks.push(Promise.all(tasks).then(() => {
             const current = blocks.get(key);
@@ -945,6 +1121,7 @@
             if (top > coveredEnd + 3 || extent !== firstExtent || loading) firstPassChanged = true;
             coveredEnd = Math.max(coveredEnd, bottom);
           }
+          await collectOriginalImages();
           readWindow(top, null, pass === 0 && !firstPassChanged ? mountedBlocks : null);
           // Let a batch finish before collecting more fallback canvases from later windows.
           if (imageTasks.length >= 32) {
@@ -1045,6 +1222,7 @@
               return waitingBoards.size === 0;
             });
           }
+          await collectOriginalImages();
           readWindow(scroller.scrollTop, keys, null, readyBoards);
           if (imageTasks.length >= 32) {
             await Promise.all(imageTasks);
@@ -1059,7 +1237,7 @@
       const boardDeadline = activeNow() + 30000;
       for (const [key, item] of blocks) {
         if (activeNow() >= boardDeadline) break;
-        if (item.boardBounds) await sharpenBoard(key, item);
+        if (whiteboards.has(key) && item.copy?.tagName === "IMG") await sharpenBoard(key, item);
       }
       if (globalThis.chrome?.runtime?.sendMessage) {
         const embedDeadline = activeNow() + 20000;
@@ -1211,6 +1389,7 @@
     const onlineEmbeds = ordered.reduce((count, { copy }) => count +
       copy.querySelectorAll("[data-export-online-embed]").length +
       Number(copy.hasAttribute("data-export-online-embed")), 0);
+    enableImageZoom(ordered);
     const rules = compactStyles(ordered, front);
     const head = '<!doctype html>\n<html lang="zh-CN"><head><meta charset="utf-8">' +
       '<meta name="viewport" content="width=device-width,initial-scale=1">' +
@@ -1224,13 +1403,22 @@
       '[data-export-online-embed]{margin:8px 0;padding:12px;border:1px solid #d9dce1;border-radius:8px;color:#526071;overflow-wrap:anywhere}' +
       '[data-export-sheet-table]{border-collapse:collapse;table-layout:fixed;max-width:100%;margin:12px 0}' +
       '[data-export-sheet-table] td,[data-export-sheet-table] th{border:1px solid #9ca3af;padding:5px 8px;white-space:pre-wrap;text-align:center;vertical-align:middle}' +
-      '[data-export-sheet-table] th{background:#f0f1f2;font-weight:600}';
+      '[data-export-sheet-table] th{background:#f0f1f2;font-weight:600}' +
+      '.export-zoom-wrap,.export-zoom-stage,.export-zoom{display:contents}' +
+      '.export-zoom-toggle,.export-zoom-close{display:none}' +
+      '.export-zoom>img{cursor:zoom-in}' +
+      '.export-zoom-toggle:checked+.export-zoom-stage{display:flex;position:fixed;inset:0;z-index:9999;overflow:auto;padding:24px;background:rgba(0,0,0,.85);box-sizing:border-box}' +
+      '.export-zoom-toggle:checked+.export-zoom-stage>.export-zoom{display:block;margin:auto;cursor:zoom-out}' +
+      '.export-zoom-toggle:checked+.export-zoom-stage img{width:auto!important;height:auto!important;max-width:none!important;max-height:none!important;background:#fff;box-shadow:0 8px 32px rgba(0,0,0,.45)}' +
+      '.export-zoom-toggle:checked+.export-zoom-stage>.export-zoom-close{display:flex;align-items:center;justify-content:center;position:fixed;top:16px;right:20px;width:36px;height:36px;border-radius:50%;background:rgba(32,33,36,.85);color:#fff;font-size:18px;cursor:pointer;z-index:10000}' +
+      '@media print{.export-zoom-toggle:checked+.export-zoom-stage,.export-zoom-toggle:checked+.export-zoom-stage>.export-zoom{display:contents}.export-zoom-close{display:none!important}}';
     const bodyStart = '</style></head><body>' + (front.cover?.getAttribute("src") ? front.cover.outerHTML : "") +
       '<main>' + (front.heading?.textContent.trim() ? front.heading.outerHTML :
         '<h1>' + escape(title) + '</h1>') +
       (incomplete ? '<p role="alert">这份导出未能确认完整。已读取 ' + ordered.length + ' 个区块。' +
         escape(diagnostics.join("，")) + '。</p>' : '') + '<section>';
     images.entries.clear();
+    images.originals.clear();
     memory?.add(-images.cachedBytes);
     nested.clear();
     tableRowsById.clear();
