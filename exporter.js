@@ -43,6 +43,7 @@
     showBoardViewer,
     captureSheet,
     sheetCoverage,
+    composeSheet,
     sheetImage
   } = globalThis.feishuCaptureMedia;
   const nextRender = () => new Promise(resolve => setTimeout(resolve, 240));
@@ -90,10 +91,12 @@
     }
     const rules = [];
     for (const [style, nodes] of groups) {
-      if (nodes.length < 3 || style.length < 64) continue;
+      if (nodes.length < 3) continue;
       const name = "export-style-" + rules.length;
+      const rule = "." + name + "." + name + "{" + style + "}";
+      if (rule.length + nodes.length * name.length >= nodes.length * style.length) continue;
       // Outrank the built-in element and attribute selectors, as inline styles did.
-      rules.push("." + name + "." + name + "{" + style + "}");
+      rules.push(rule);
       for (const node of nodes) {
         node.classList.add(name);
         node.removeAttribute("style");
@@ -270,7 +273,13 @@
     if (source.nodeType === Node.TEXT_NODE) return document.createTextNode(source.data);
     if (!(source instanceof Element) || source.matches(ignored)) return null;
     const rowCopy = imageCache.rows.get(source);
-    if (rowCopy && !fixedHeader) return rowCopy.cloneNode(true);
+    if (rowCopy && !fixedHeader && tableBodyStats) {
+      // Keep the fallback text for the coverage check without cloning this row twice.
+      const placeholder = document.createElement("tr");
+      placeholder.textContent = rowCopy.textContent;
+      imageCache.rowFallbacks.set(placeholder, rowCopy);
+      return placeholder;
+    }
     const computed = getComputedStyle(source);
     if (!fixedHeader && (computed.display === "none" || computed.visibility === "hidden" ||
         computed.opacity === "0")) return null;
@@ -387,7 +396,7 @@
           const copy = readNode(row, pending, imageCache, stats, null, true);
           if (copy) target.createTHead().append(copy);
         }
-        restoreGrid(target);
+        if (![...target.rows].some(row => imageCache.rowFallbacks.has(row))) restoreGrid(target);
       }
       if (source.matches(".docx-table-block")) {
         const table = target.querySelector("table");
@@ -427,7 +436,8 @@
     let retriesFinished;
     const blocks = new Map();
     const images = {
-      entries: new Map(), fetch: limitConcurrency(6), rows: new WeakMap(), canvases: new WeakMap()
+      entries: new Map(), fetch: limitConcurrency(6), rows: new WeakMap(),
+      rowFallbacks: new WeakMap(), canvases: new WeakMap()
     };
     const imageTasks = [];
     const front = {};
@@ -631,11 +641,10 @@
             const stats = { images: 0, missingImages: 0 };
             const table = structuredSheet(block, imageTasks, images, stats);
             if (table) {
-              if (sheet.frame) sheet.frame.canvas.width = 0;
               delete sheet.frame;
               Object.assign(sheet, { table, stats });
             } else {
-              sheet.frame = captureSheet(block, viewport, sheet.frame);
+              sheet.frame = captureSheet(block, viewport, sheet.frame, imageTasks);
             }
           }
           sheets.set(key, sheet);
@@ -739,7 +748,7 @@
       }
       front.cover = cover;
       front.heading = headingCopy;
-      const step = Math.max(100, Math.floor(scroller.clientHeight * 0.58));
+      const step = Math.max(100, Math.floor(scroller.clientHeight * 0.75));
       const firstExtent = scroller.scrollHeight;
       const mountedBlocks = new Set();
       let coveredEnd = 0;
@@ -808,7 +817,8 @@
           count + (sheet.table?.rows.length || sheet.frame?.coverage.reduce((sum, row) => sum + row, 0) || 0), 0);
         const signature = [Math.round(scroller.scrollHeight / 4), blocks.size, rows, painted, seenHeadings.size,
           [...nested.values()].reduce((count, children) => count + children.size, 0)].join(":");
-        if (pass > 0 && signature === lastSignature && !pendingOutline() && !pendingBlocks.size &&
+        // Once document coverage settles, revisit loading blocks at their recorded positions.
+        if (pass > 0 && signature === lastSignature && !pendingOutline() &&
             scroller.scrollHeight + scroller.clientHeight >= highestExtent) {
           stable = true;
           break;
@@ -825,7 +835,8 @@
           const block = blocks.get(key);
           const sheet = sheets.get(key);
           return !block || block.loaded === false || pendingBlocks.has(key) || block.stats.missingImages ||
-            tablePositions.has(key) && !block.tableRows || sheet && !sheet.table && !sheet.frame;
+            tablePositions.has(key) && !block.tableRows ||
+            sheet && !sheet.table && !sheetCoverage(sheet.frame).painted;
         }).sort(([, a], [, b]) => a - b);
         if (!retryPositions.length) break;
         for (let i = 0; i < retryPositions.length && activeNow() < retryDeadline;) {
@@ -907,8 +918,10 @@
       item.copy.setAttribute("data-export-block", key);
       // Try a structured table first and encode the composed canvas only for the image fallback.
       const coverage = !sheet.table && key !== overrideKey ? sheetCoverage(sheet.frame) : null;
+      const canvas = coverage?.painted ? await composeSheet(sheet.frame) : null;
+      delete sheet.frame;
       const model = key === overrideKey ? workbookOverride.model :
-        (coverage?.complete ? globalThis.feishuSheetCanvas.fromCanvas(sheet.frame.canvas) : null);
+        (coverage?.complete && canvas ? globalThis.feishuSheetCanvas.fromCanvas(canvas) : null);
       const table = model ? globalThis.feishuSheetTable.toTable(model) : sheet.table;
       if (table) {
         item.copy.append(table);
@@ -923,8 +936,8 @@
       } else {
         const { painted, complete } = coverage;
         let image;
-        if (painted) {
-          try { image = await sheetImage(sheet.frame); } catch { /* Report an incomplete sheet. */ }
+        if (painted && canvas) {
+          try { image = await sheetImage(canvas); } catch { /* Report an incomplete sheet. */ }
         }
         if (image) {
           item.copy.append(image);
@@ -937,10 +950,7 @@
           "此电子表格未能确认完整采集，请对照在线原文。";
         item.copy.append(note);
       }
-      if (sheet.frame) {
-        sheet.frame.canvas.width = 0;
-        delete sheet.frame;
-      }
+      if (canvas) canvas.width = 0;
     }
     for (const item of ordered) {
       for (const wrapper of item.copy.querySelectorAll("[data-export-virtual]")) {
@@ -956,7 +966,17 @@
         const rows = [...(tableRowsById.get(table.getAttribute("data-export-table"))?.values() || [])];
         const body = table.tBodies[0];
         if (!body || table.tBodies.length !== 1 || rows.length < body.rows.length ||
-            rows.reduce((sum, row) => sum + row.value, 0) < body.innerText.trim().length) continue;
+            rows.reduce((sum, row) => sum + row.value, 0) < body.innerText.trim().length) {
+          let restored = false;
+          for (const row of [...table.rows]) {
+            const fallback = images.rowFallbacks.get(row);
+            if (!fallback) continue;
+            row.replaceWith(fallback.cloneNode(true));
+            restored = true;
+          }
+          if (restored) restoreGrid(table);
+          continue;
+        }
         const oldStats = tableBodyStats.get(body);
         if (oldStats) {
           item.stats.images -= oldStats.images;
