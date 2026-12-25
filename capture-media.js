@@ -25,6 +25,21 @@
     return right < left ? null : { left, top, width: right - left + 1, height: bottom - top + 1 };
   }
 
+  function pngBlob(canvas) {
+    return new Promise(resolve => canvas.toBlob(resolve, "image/png"));
+  }
+
+  async function pngData(canvas) {
+    const blob = await pngBlob(canvas);
+    if (!blob) return null;
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(reader.result);
+      reader.onerror = () => reject(reader.error);
+      reader.readAsDataURL(blob);
+    });
+  }
+
   function boardImage(block, preview) {
     const layers = [...block.querySelectorAll(boardCanvasSelector)].filter(canvas => {
       const box = canvas.getBoundingClientRect();
@@ -48,7 +63,9 @@
           bounds.width * scaleX, bounds.height * scaleY);
       }
       const pixels = context.getImageData(0, 0, canvas.width, canvas.height).data;
-      if (!pixels.some((value, index) => index % 4 === 3 && value > 0)) return null;
+      let alpha = 3;
+      while (alpha < pixels.length && !pixels[alpha]) alpha += 4;
+      if (alpha >= pixels.length) return null;
       const bounds = boardDrawingBounds(pixels, canvas.width, canvas.height);
       if (preview) {
         // A complete redraw should grow on both axes, preserve the drawing's proportions, and leave a margin.
@@ -69,11 +86,15 @@
           0, 0, output.width, output.height);
       }
       const image = document.createElement("img");
-      image.src = output.toDataURL("image/png");
+      const ready = pngData(output).then(data => {
+        if (!data) return false;
+        image.src = data;
+        return true;
+      }, () => false);
       image.alt = "飞书画板";
       image.style.cssText = "display:block;max-width:100%;height:auto";
       image.style.width = preview ? preview.copy.style.width : rect.width + "px";
-      return { image, bounds };
+      return { image, bounds, ready };
     } catch {
       return null;
     } finally {
@@ -109,7 +130,7 @@
     }));
   }
 
-  function captureSheet(block, viewport, previous) {
+  function captureSheet(block, viewport, previous, pending) {
     const surface = block.querySelector(".embed-spreadsheet, .embed-spreadsheet-wrap, .spreadsheet-wrap") || block;
     const blockBounds = block.getBoundingClientRect();
     const surfaceBounds = surface.getBoundingClientRect();
@@ -141,7 +162,9 @@
         }
       }
       const pixels = new Uint32Array(context.getImageData(0, 0, width, tile.height).data.buffer);
-      if (!pixels.some(pixel => pixel !== pixels[0])) return previous;
+      let index = 1;
+      while (index < pixels.length && pixels[index] === pixels[0]) index++;
+      if (index === pixels.length) return previous;
       const coverage = new Uint8Array(tile.height);
       // A transparent canvas, spinner, or empty backing layer is not sheet data.
       for (let row = 0; row < tile.height; row++) {
@@ -155,25 +178,30 @@
         }
       }
       if (!coverage.some(Boolean)) return previous;
-      coverage.fill(1, coverage.indexOf(1), coverage.lastIndexOf(1) + 1);
-      if (previous && (previous.canvas.width !== width || previous.canvas.height !== height)) {
+      const first = coverage.indexOf(1);
+      const last = coverage.lastIndexOf(1) + 1;
+      if (previous && (previous.width !== width || previous.height !== height)) {
         // Canvas coordinates changed during layout. Keep frames from the new layout together.
         previous = null;
       }
       const result = previous || {
-        canvas: Object.assign(document.createElement("canvas"), { width, height }),
+        width, height, strips: [],
         coverage: new Uint8Array(height),
         scrollable: surface.scrollHeight > surface.clientHeight + 28 &&
           /^(auto|scroll)$/.test(getComputedStyle(surface).overflowY)
       };
-      const output = result.canvas.getContext("2d");
-      for (let row = 0; row < coverage.length;) {
-        if (!coverage[row]) { row++; continue; }
-        const first = row++;
-        while (coverage[row]) row++;
-        output.drawImage(tile, 0, first, width, row - first, 0, start + first, width, row - first);
-        result.coverage.fill(1, start + first, start + row);
+      const top = start + first;
+      const bottom = start + last;
+      let opaque = true;
+      for (let i = first * width; i < last * width; i++) {
+        if ((pixels[i] >>> 24) !== 255) { opaque = false; break; }
       }
+      const data = pngBlob(tile).catch(() => null);
+      pending.push(data);
+      // An opaque strip replaces all earlier strips that it fully covers.
+      if (opaque) result.strips = result.strips.filter(strip => strip.top < top || strip.bottom > bottom);
+      result.strips.push({ top, bottom, first, data });
+      result.coverage.fill(1, top, bottom);
       return result;
     } catch {
       return previous;
@@ -195,9 +223,32 @@
     return { painted: true, complete };
   }
 
-  function sheetImage(sheet) {
+  async function composeSheet(sheet) {
+    const canvas = Object.assign(document.createElement("canvas"), { width: sheet.width, height: sheet.height });
+    try {
+      const context = canvas.getContext("2d");
+      for (const { top, bottom, first, data } of sheet.strips) {
+        const blob = await data;
+        if (!blob) throw new Error("Sheet strip encoding failed");
+        const bitmap = await createImageBitmap(blob);
+        try {
+          context.drawImage(bitmap, 0, first, sheet.width, bottom - top, 0, top, sheet.width, bottom - top);
+        } finally {
+          bitmap.close();
+        }
+      }
+      return canvas;
+    } catch {
+      canvas.width = 0;
+      return null;
+    }
+  }
+
+  async function sheetImage(canvas) {
+    const data = await pngData(canvas);
+    if (!data) return null;
     const image = document.createElement("img");
-    image.src = sheet.canvas.toDataURL("image/png");
+    image.src = data;
     image.alt = "飞书电子表格";
     image.style.cssText = "display:block;max-width:100%;height:auto";
     return image;
@@ -212,6 +263,7 @@
     showBoardViewer,
     captureSheet,
     sheetCoverage,
+    composeSheet,
     sheetImage
   };
 })();
