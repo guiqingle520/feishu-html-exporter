@@ -301,6 +301,20 @@
       if (width > 0) target.style.width = width + "px";
       if (height > 0 && !["table", "col"].includes(tag)) target.style.height = height + "px";
     }
+    if (source.matches(".callout-block")) {
+      target.style.position = "relative";
+    }
+    if (computed.position === "absolute" && source.matches(".callout-block > .callout-emoji-container")) {
+      // The editor positions the icon against a comment wrapper that the export does not position.
+      const container = source.parentElement;
+      const box = container.getBoundingClientRect();
+      const icon = source.getBoundingClientRect();
+      target.style.position = "absolute";
+      target.style.left = icon.left - box.left - container.clientLeft - (parseFloat(computed.marginLeft) || 0) + "px";
+      target.style.top = icon.top - box.top - container.clientTop - (parseFloat(computed.marginTop) || 0) + "px";
+      target.style.width = computed.width;
+      target.style.height = computed.height;
+    }
     if (slotOwner && source.matches(".render-unit-wrapper") &&
         source.closest("[data-block-id]") === slotOwner &&
         [...source.children].some(child => child.hasAttribute("data-block-id"))) {
