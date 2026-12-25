@@ -144,11 +144,9 @@
     if (!naturalWidth || !naturalHeight) return null;
     try {
       const canvas = document.createElement("canvas");
-      // Preserve the original fetch. Limit only the pixel backup of oversized rendered images.
-      const scale = Math.min(1, Math.sqrt(4000000 / (naturalWidth * naturalHeight)));
-      canvas.width = Math.max(1, Math.floor(naturalWidth * scale));
-      canvas.height = Math.max(1, Math.floor(naturalHeight * scale));
-      canvas.getContext("2d").drawImage(image, 0, 0, canvas.width, canvas.height);
+      canvas.width = naturalWidth;
+      canvas.height = naturalHeight;
+      canvas.getContext("2d").drawImage(image, 0, 0);
       return canvas;
     } catch {
       return null;
@@ -173,22 +171,33 @@
     }
   }
 
+  async function embeddedResponse(response) {
+    if (!response?.ok) return null;
+    const result = await blobData(await response.blob());
+    return raster.test(result) ? result : null;
+  }
+
   async function getImage(url) {
     if (/^(https?:|blob:)/i.test(url)) {
       const modes = new URL(url).origin === location.origin ? ["include"] : ["omit", "include"];
       for (const credentials of modes) {
         try {
-          const response = await fetch(url, { credentials, signal: AbortSignal.timeout(4500) });
-          if (response.ok) {
-            const result = await blobData(await response.blob());
-            if (raster.test(result)) return result;
-          }
+          const result = await embeddedResponse(await fetch(url, { credentials, signal: AbortSignal.timeout(4500) }));
+          if (result) return result;
         } catch {
           // Try the next credential mode or the already rendered canvas fallback.
         }
       }
     }
     return null;
+  }
+
+  function imagePixels(nodes) {
+    let pixels = 0;
+    for (const image of nodes) {
+      if (image.complete) pixels += image.naturalWidth * image.naturalHeight;
+    }
+    return pixels;
   }
 
   function stickyRows(table) {
@@ -348,7 +357,13 @@
       let entry = imageCache.entries.get(url);
       if (!entry) {
         entry = { snapshot: null, settled: false };
-        entry.data = imageCache.fetch(() => getImage(url)).then(async result => {
+        // Start reading a local Blob before a virtualized image block can revoke its URL.
+        const local = url.startsWith("blob:") ? fetch(url).catch(() => null) : null;
+        const original = imageCache.fetch(async () => {
+          if (!local) return getImage(url);
+          try { return await embeddedResponse(await local); } catch { return null; }
+        });
+        entry.data = original.then(async result => {
           entry.settled = true;
           const snapshot = entry.snapshot;
           entry.snapshot = null;
@@ -653,8 +668,11 @@
         nearby.push(key);
         blockPositions.set(key, y);
         const previewPending = Boolean(block.querySelector(".docx-block-loading-visible"));
-        const imagePending = block.dataset.blockType === "image" &&
-          ![...block.querySelectorAll("img")].some(image => image.complete && image.naturalWidth);
+        const imageNodes = [...block.querySelectorAll("img")];
+        const imageBlock = block.dataset.blockType === "image";
+        const imagePending = imageBlock && !imageNodes.some(image => image.complete && image.naturalWidth);
+        const upscaled = imageBlock && imageNodes.some(image => image.complete && image.naturalWidth &&
+          image.naturalWidth < image.getBoundingClientRect().width * 0.9);
         const loaded = !previewPending && !imagePending;
         if (loaded) {
           loadedBlocks.add(key);
@@ -694,10 +712,12 @@
                 bounds.top > scrollerTop + scroller.clientHeight + 250) continue;
             const score = (child.innerText || "").trim().length +
               child.querySelectorAll("table.table tr, img[src], canvas").length * 50;
-            if ((children.get(id)?.score ?? -1) >= score) continue;
+            const pixels = imagePixels(child.querySelectorAll("img"));
+            const previous = children.get(id);
+            if (previous && (previous.score > score || previous.score === score && previous.pixels >= pixels)) continue;
             const stats = { images: 0, missingImages: 0 };
             const copy = readNode(child, imageTasks, images, stats, undefined, false, tableBodyStats);
-            if (copy) children.set(id, { copy, score, offset: bounds.top - rect.top, stats });
+            if (copy) children.set(id, { copy, score, pixels, offset: bounds.top - rect.top, stats });
           }
         }
         if (block.matches(".docx-table-block")) tablePositions.set(key, y);
@@ -706,11 +726,13 @@
         const textLength = (block.textContent || "").trim().length;
         const mediaCount = [...block.querySelectorAll("img, canvas, svg, table")]
           .filter(node => !(node instanceof HTMLImageElement) || node.complete && node.naturalWidth).length;
+        const pixels = imagePixels(imageNodes);
         const score = textLength + mediaCount * 500;
         const existing = blocks.get(key);
         const recovered = loaded && existing && !existing.loaded;
+        const sharper = existing && pixels > existing.pixels && tableRows === existing.tableRows;
         if (existing && (existing.tableRows > tableRows ||
-            !retry && !recovered && existing.tableRows === tableRows && existing.score >= score)) continue;
+            !retry && !recovered && !sharper && existing.tableRows === tableRows && existing.score >= score)) continue;
         const stats = { images: 0, missingImages: 0 };
         const tasks = [];
         let copy;
@@ -732,12 +754,14 @@
           wrapper.replaceChildren();
         }
         copy.setAttribute("data-export-block", key);
-        const candidate = { copy, y, score, stats, tableRows, loaded, boardBounds };
-        if (retry) {
+        const candidate = { copy, y, score, stats, tableRows, loaded, boardBounds, pixels, upscaled };
+        if (retry || sharper) {
           imageTasks.push(Promise.all(tasks).then(() => {
             const current = blocks.get(key);
             if (!current || tableRows > current.tableRows || tableRows === current.tableRows &&
-                (loaded && !current.loaded || stats.missingImages < current.stats.missingImages &&
+                (loaded && !current.loaded || pixels > current.pixels && score >= current.score &&
+                 stats.images >= current.stats.images && stats.missingImages <= current.stats.missingImages ||
+                 stats.missingImages < current.stats.missingImages &&
                  stats.images >= current.stats.images && score >= current.score)) {
               blocks.set(key, candidate);
             }
@@ -864,7 +888,7 @@
         const retryPositions = [...blockPositions].filter(([key]) => {
           const block = blocks.get(key);
           const sheet = sheets.get(key);
-          return !block || block.loaded === false || pendingBlocks.has(key) || block.stats.missingImages ||
+          return !block || block.loaded === false || pendingBlocks.has(key) || block.stats.missingImages || block.upscaled ||
             tablePositions.has(key) && !block.tableRows ||
             sheet && !sheet.table && !sheetCoverage(sheet.frame).painted;
         }).sort(([, a], [, b]) => a - b);
